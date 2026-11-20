@@ -1477,6 +1477,141 @@ fn notification_event(sequence: u64, kind: crate::pipeline::EventKind) -> Pipeli
 }
 
 #[tokio::test]
+async fn checkpoint_configuration_preserves_saved_generation_policies_in_memory_and_on_disk() {
+    use crate::pipeline::generation_policy::GenerationPolicy;
+
+    let cases = [
+        (
+            Some(GenerationPolicy::default()),
+            serde_json::json!({"version":7,"autoRetryEnabled":true,"frameSamplingRatio":null,"frameSamplingFps":null}),
+        ),
+        (
+            Some(GenerationPolicy {
+                version: 7,
+                auto_retry_enabled: false,
+                frame_sampling_ratio: None,
+                frame_sampling_fps: None,
+            }),
+            serde_json::json!({"version":7,"autoRetryEnabled":false,"frameSamplingRatio":null,"frameSamplingFps":null}),
+        ),
+        (
+            Some(GenerationPolicy {
+                version: 7,
+                auto_retry_enabled: true,
+                frame_sampling_ratio: Some(0.375),
+                frame_sampling_fps: None,
+            }),
+            serde_json::json!({"version":7,"autoRetryEnabled":true,"frameSamplingRatio":0.375,"frameSamplingFps":null}),
+        ),
+        (
+            Some(GenerationPolicy {
+                version: 7,
+                auto_retry_enabled: false,
+                frame_sampling_ratio: None,
+                frame_sampling_fps: Some(7.5),
+            }),
+            serde_json::json!({"version":7,"autoRetryEnabled":false,"frameSamplingRatio":null,"frameSamplingFps":7.5}),
+        ),
+        (
+            Some(GenerationPolicy {
+                version: 5,
+                auto_retry_enabled: false,
+                frame_sampling_ratio: Some(0.4),
+                frame_sampling_fps: None,
+            }),
+            serde_json::json!({"version":5,"autoRetryEnabled":false,"frameSamplingRatio":0.4,"frameSamplingFps":null}),
+        ),
+        (None, Value::Null),
+    ];
+    for (policy, expected) in cases {
+        let (_root, service, task) = fixture().await;
+        let run = notification_run(&service, task.task_id);
+        let mut checkpoint = crate::project::PipelineStateFile::created(Quality::Balanced);
+        checkpoint.generation_policy = policy;
+        let configuration = checkpoint_snapshot(&checkpoint);
+        assert_eq!(configuration.get("generation_policy"), Some(&expected));
+        // Both live checkpoints and state-file recovery expose the same saved
+        // policy. The literal expectation also checks versions and nulls.
+        assert_eq!(
+            actual_snapshot(serde_json::to_value(&checkpoint).unwrap()).get("generation_policy"),
+            Some(&expected)
+        );
+        service.on_runner_update(
+            task.task_id,
+            run,
+            RunnerUpdate::Configuration(configuration),
+        );
+        let saved = service.get(task.task_id).await.unwrap();
+        assert_eq!(saved.generation_policy, policy);
+        assert_eq!(
+            saved.actual_configuration.as_ref().unwrap()["generation_policy"],
+            expected
+        );
+        service.persist().await.unwrap();
+        let disk: Registry =
+            serde_json::from_slice(&std::fs::read(service.root.join("tasks.json")).unwrap())
+                .unwrap();
+        assert_eq!(disk.tasks[&task.task_id].generation_policy, policy);
+        assert_eq!(
+            disk.tasks[&task.task_id].actual_configuration,
+            saved.actual_configuration
+        );
+        let restored = TaskService::at(service.root.clone())
+            .get(task.task_id)
+            .await
+            .unwrap();
+        assert_eq!(restored.generation_policy, policy);
+        assert_eq!(restored.actual_configuration, saved.actual_configuration);
+    }
+}
+
+#[tokio::test]
+async fn stale_run_checkpoint_configuration_cannot_replace_current_generation_policy() {
+    let (_root, service, task) = fixture().await;
+    let previous = notification_run(&service, task.task_id);
+    let current = notification_run(&service, task.task_id);
+    let mut checkpoint = crate::project::PipelineStateFile::created(Quality::Balanced);
+    checkpoint.generation_policy = Some(crate::pipeline::generation_policy::GenerationPolicy {
+        version: 5,
+        auto_retry_enabled: false,
+        frame_sampling_ratio: Some(0.4),
+        frame_sampling_fps: None,
+    });
+    service.on_runner_update(
+        task.task_id,
+        current,
+        RunnerUpdate::Configuration(checkpoint_snapshot(&checkpoint)),
+    );
+    let saved = service.get(task.task_id).await.unwrap();
+    assert_eq!(saved.generation_policy, checkpoint.generation_policy);
+    assert_eq!(
+        saved.actual_configuration.as_ref().unwrap()["generation_policy"],
+        serde_json::json!({"version":5,"autoRetryEnabled":false,"frameSamplingRatio":0.4,"frameSamplingFps":null})
+    );
+    // Delayed legacy and current-default snapshots must both be rejected.
+    for policy in [None, Some(Default::default())] {
+        checkpoint.generation_policy = policy;
+        service.on_runner_update(
+            task.task_id,
+            previous,
+            RunnerUpdate::Configuration(checkpoint_snapshot(&checkpoint)),
+        );
+        assert_eq!(
+            serde_json::to_value(service.get(task.task_id).await.unwrap()).unwrap(),
+            serde_json::to_value(&saved).unwrap()
+        );
+    }
+    service.persist().await.unwrap();
+    let restored = TaskService::at(service.root.clone())
+        .get(task.task_id)
+        .await
+        .unwrap();
+    assert_eq!(restored.generation_policy, saved.generation_policy);
+    assert_eq!(restored.actual_configuration, saved.actual_configuration);
+    assert_eq!(restored.run_id, Some(current));
+}
+
+#[tokio::test]
 async fn brush_executions_survive_runtime_clear_and_are_isolated_per_attempt_and_run() {
     use crate::pipeline::{
         event::PipelineOperation, runtime::RuntimeTracker, EventKind, PipelineEngine,
@@ -4587,6 +4722,74 @@ async fn committed_task_fixture() -> CommittedTaskFixture {
         final_ply,
         transaction,
         model: std::fs::read(&published.output.final_ply).unwrap(),
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn committed_result_repairs_all_failed_views_while_normal_readers_remain_open() {
+    use std::io::Read;
+
+    let fixture = committed_task_fixture().await;
+    let metadata_path = fixture.project.join("project.json");
+    let state_path = fixture.project.join("state.json");
+    let mut metadata: crate::project::ProjectMetadata =
+        serde_json::from_slice(&std::fs::read(&metadata_path).unwrap()).unwrap();
+    metadata.status = ProjectStatus::Failed;
+    metadata.output = None;
+    metadata.failure_message = Some("previous post-commit save failure".into());
+    atomic_write_json(&metadata_path, &metadata).await.unwrap();
+    let mut state = crate::project::PipelineStateFile::created(metadata.quality);
+    state.stage = PipelineStage::TrainingSplats;
+    state.brush_complete = false;
+    let training = serde_json::to_value(&state.brush_training).unwrap();
+    atomic_write_json(&state_path, &state).await.unwrap();
+    let original_task = {
+        let mut registry = fixture.service.records();
+        let saved = registry.tasks.get_mut(&fixture.task.task_id).unwrap();
+        saved.status = TaskStatus::Failed;
+        saved.result = None;
+        saved.clone()
+    };
+    fixture.service.persist().await.unwrap();
+    let registry_path = fixture.root.path().join("registry/tasks.json");
+    let mut old_views = [&metadata_path, &state_path, &registry_path].map(|path| {
+        (
+            std::fs::File::open(path).unwrap(),
+            std::fs::read(path).unwrap(),
+        )
+    });
+    let restored = TaskService::at(fixture.root.path().join("registry"));
+    *restored.executor.lock().unwrap() = Some(Arc::new(|_, _| {
+        Box::pin(async { panic!("Committed recovery must not execute generation") })
+    }));
+    let recovered = restored.get(fixture.task.task_id).await.unwrap();
+    assert_eq!(recovered.status, TaskStatus::Completed);
+    assert!(recovered.error.is_none());
+    assert!(recovered.result.is_some());
+    assert_eq!(recovered.run_id, original_task.run_id);
+    assert_eq!(
+        serde_json::to_value(&recovered.runs).unwrap(),
+        serde_json::to_value(&original_task.runs).unwrap()
+    );
+    assert_eq!(recovered.elapsed_ms, original_task.elapsed_ms);
+    assert_eq!(std::fs::read(&fixture.final_ply).unwrap(), fixture.model);
+    let saved: crate::project::PipelineStateFile =
+        serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(saved.stage, PipelineStage::Completed);
+    assert!(saved.brush_complete);
+    assert_eq!(
+        serde_json::to_value(saved.brush_training).unwrap(),
+        training
+    );
+    let metadata: crate::project::ProjectMetadata =
+        serde_json::from_slice(&std::fs::read(&metadata_path).unwrap()).unwrap();
+    assert_eq!(metadata.status, ProjectStatus::Completed);
+    assert!(metadata.output.is_some());
+    for (reader, before) in &mut old_views {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(&bytes, before);
     }
 }
 
