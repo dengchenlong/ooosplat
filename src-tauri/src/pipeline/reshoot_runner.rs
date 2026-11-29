@@ -512,6 +512,26 @@ pub(super) fn source_identity(source: &SourceAssets) -> Result<String> {
     } else {
         hash.update(b"external-colmap-source-v1");
     }
+    if let Some(geometry) = catalog::geometry_publication(&source.root)? {
+        hash.update(serde_json::to_vec(&geometry)?);
+        let editing = source.metadata.editing.validate(geometry.raw_count)?;
+        hash.update(crate::reconstruction::edit_mask::read_mask(
+            &source.root,
+            editing,
+        )?);
+        for relative in [&geometry.raw_path, &geometry.votes_path] {
+            let path = crate::pipeline::geometry_supervision::owned(&source.root, relative)?;
+            let stat = path.metadata()?;
+            hash.update(stat.len().to_le_bytes());
+            hash.update(
+                stat.modified()?
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|_| changed())?
+                    .as_nanos()
+                    .to_le_bytes(),
+            );
+        }
+    }
     if source.colmap_input_mode == ReshootColmapInputMode::LegacySharedFrames {
         hash.update(source.colmap_input_mode.identity_tag());
         hash.update(
@@ -1758,8 +1778,6 @@ impl PipelineRunner {
                         panorama_dimensions: dims,
                         existing_camera_id: reused_camera_id,
                         camera_params: None,
-                        ordinary_images: metadata.input_type == ProjectInputType::Images
-                            && !is_panorama,
                         max_size: if state.planner_enabled {
                             state
                                 .resolution_plan

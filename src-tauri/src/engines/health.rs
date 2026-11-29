@@ -2,7 +2,7 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use serde::{Deserialize, Serialize};
@@ -33,6 +33,9 @@ pub struct EngineStatus {
     pub acceleration: Option<ColmapAccelerationStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub colmap_cli_family: Option<ColmapCliFamily>,
+    /// Desktop-only optional inference resource status; never an engine gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry_model: Option<crate::pipeline::geometry_supervision::GeometryModelHealth>,
     pub detail: String,
 }
 
@@ -148,12 +151,52 @@ const NVIDIA_SMI_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCELERATION_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const ACCELERATION_DIAGNOSTIC_LIMIT: u64 = 512 * 1024;
 const ACCELERATION_OUTPUT_LIMIT: usize = 4 * 1024;
+const ACCELERATION_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProbePolicy {
     Cached,
     Refresh,
     Task,
+}
+
+#[derive(Clone, Copy)]
+enum ProbeDiagnosticKind {
+    DeviceQuery,
+    Outcome,
+}
+
+#[derive(Default)]
+struct ProbeDiagnosticHistory {
+    device_query: Option<(Instant, String)>,
+    outcome: Option<(Instant, String)>,
+}
+
+impl ProbeDiagnosticHistory {
+    fn should_log(
+        &mut self,
+        kind: ProbeDiagnosticKind,
+        message: &str,
+        now: Instant,
+        transient: bool,
+        force: bool,
+    ) -> bool {
+        let slot = match kind {
+            ProbeDiagnosticKind::DeviceQuery => &mut self.device_query,
+            ProbeDiagnosticKind::Outcome => &mut self.outcome,
+        };
+        if !force
+            && slot.as_ref().is_some_and(|(at, previous)| {
+                previous == message
+                    && (!transient
+                        || now.saturating_duration_since(*at) < ACCELERATION_ERROR_LOG_INTERVAL)
+            })
+        {
+            return false;
+        }
+        *slot = Some((now, message.to_owned()));
+        true
+    }
 }
 
 #[derive(Clone, Default)]
@@ -170,6 +213,95 @@ struct AccelerationProbeState {
 fn acceleration_probe_service() -> &'static AccelerationProbeService {
     static SERVICE: OnceLock<AccelerationProbeService> = OnceLock::new();
     SERVICE.get_or_init(AccelerationProbeService::default)
+}
+
+/// A planning hint, not an execution authorization. Invalidate on ordinary
+/// executable/runtime replacement and on manifest changes. Actual task
+/// admission still runs the complete engine and GPU checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct FileProbeStamp {
+    path: PathBuf,
+    size: u64,
+    modified: SystemTime,
+}
+
+pub(super) fn file_probe_stamp(path: &Path) -> Option<FileProbeStamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(FileProbeStamp {
+        path: path.canonicalize().ok()?,
+        size: metadata.len(),
+        modified: metadata.modified().ok()?,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ColmapHealthKey {
+    path: PathBuf,
+    root: PathBuf,
+    executable: Option<FileProbeStamp>,
+    manifest: Option<FileProbeStamp>,
+    runtime: Option<FileProbeStamp>,
+    release_info: Option<FileProbeStamp>,
+    release_inventory: Option<FileProbeStamp>,
+}
+
+pub(super) fn colmap_health_key(path: &Path, root: &Path) -> ColmapHealthKey {
+    ColmapHealthKey {
+        path: path.to_owned(),
+        root: root.to_owned(),
+        executable: file_probe_stamp(path),
+        manifest: file_probe_stamp(&requirements_manifest_path(root)),
+        runtime: path.parent().and_then(file_probe_stamp),
+        release_info: path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(|dir| file_probe_stamp(&dir.join("BUILD-INFO.json"))),
+        release_inventory: path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(|dir| file_probe_stamp(&dir.join("SHA256SUMS"))),
+    }
+}
+
+#[derive(Default)]
+struct ColmapHealthCache {
+    latest: std::sync::Mutex<Option<(Instant, ColmapHealthKey, EngineStatus, bool)>>,
+    gate: tokio::sync::Mutex<()>,
+}
+
+impl ColmapHealthCache {
+    fn fresh_status(&self, key: &ColmapHealthKey) -> Option<EngineStatus> {
+        self.latest
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .filter(|(at, saved, _, _)| saved == key && at.elapsed() <= ACCELERATION_CACHE_TTL)
+            .map(|(_, _, status, _)| status.clone())
+    }
+}
+
+fn colmap_health_cache() -> &'static ColmapHealthCache {
+    static CACHE: OnceLock<ColmapHealthCache> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// Reuse the actual help + distribution verification. Never start a probe for analytics.
+pub(crate) fn observed_colmap_release(
+    path: &Path,
+) -> Option<crate::pipeline::run_observation::EngineRelease> {
+    let cache = colmap_health_cache().latest.lock().ok()?;
+    let (_, key, status, pinned) = cache.as_ref()?;
+    if !pinned
+        || !status.can_start
+        || key.path != path
+        || colmap_health_key(path, &key.root) != *key
+    {
+        return None;
+    }
+    let lock: serde_json::Value =
+        serde_json::from_str(include_str!("../../../engines/colmap-runtime.json")).ok()?;
+    (lock["releaseTag"] == "colmap-4.2.1-runtime.2")
+        .then_some(crate::pipeline::run_observation::EngineRelease::Colmap421Runtime2)
 }
 
 #[derive(Debug, Clone)]
@@ -208,6 +340,22 @@ impl EnginePaths {
             brush: root.join("linux").join("brush").join("brush_app"),
             root,
         };
+        // Diagnostic development override only: a version string or PATH
+        // lookup is not sufficient to admit a different Brush runtime.
+        if cfg!(debug_assertions) {
+            if let Some(override_path) = std::env::var_os("OOOSPLAT_BRUSH")
+                .map(PathBuf::from)
+                .filter(|p| {
+                    super::brush::is_pinned_runtime(p)
+                        || crate::pipeline::geometry_supervision::local_brush_support(p)
+                })
+            {
+                return Self {
+                    brush: override_path,
+                    ..paths
+                };
+            }
+        }
         paths
     }
 
@@ -367,6 +515,7 @@ fn missing(kind: EngineKind, path: &Path) -> EngineStatus {
         cpu_only: None,
         acceleration: None,
         colmap_cli_family: None,
+        geometry_model: None,
         detail: format!("未找到 {}", path.display()),
     }
 }
@@ -402,6 +551,7 @@ async fn check_basic(kind: EngineKind, path: &Path, args: &[&str]) -> EngineStat
                 cpu_only: None,
                 acceleration: None,
                 colmap_cli_family: None,
+                geometry_model: None,
                 detail: if output.success {
                     "引擎可启动".into()
                 } else {
@@ -424,6 +574,7 @@ async fn check_basic(kind: EngineKind, path: &Path, args: &[&str]) -> EngineStat
             cpu_only: None,
             acceleration: None,
             colmap_cli_family: None,
+            geometry_model: None,
             detail: error.to_string(),
         },
     }
@@ -436,7 +587,7 @@ async fn check_brush(path: &Path) -> EngineStatus {
     }
     if status.version.as_deref() != Some("brush-cli 1.0.0") {
         status.can_start = false;
-        status.detail = "需要 OOOBrush ooo-v1.0.0 的无界面 brush-cli；请重新准备 Brush".into();
+        status.detail = "需要 OOOBrush ooo-v1.1.0 的无界面 brush-cli；请重新准备 Brush".into();
         return status;
     }
     let manager = ProcessManager::new();
@@ -459,7 +610,15 @@ async fn check_brush(path: &Path) -> EngineStatus {
                 .collect();
             status.can_start = output.success && missing.is_empty();
             status.detail = if status.can_start {
-                "OOOBrush ooo-v1.0.0 无界面 CLI 可启动；GPU 训练将在任务中验证".into()
+                let executable = path.to_owned();
+                if tokio::task::spawn_blocking(move || super::brush::is_pinned_runtime(&executable))
+                    .await
+                    .unwrap_or(false)
+                {
+                    "OOOBrush ooo-v1.1.0 无界面 CLI 可启动；GPU 训练将在任务中验证".into()
+                } else {
+                    "Brush 无界面 CLI 可启动；GPU 训练将在任务中验证".into()
+                }
             } else {
                 format!(
                     "OOOBrush CLI 参数检查失败，缺失参数：{}，退出码：{:?}",
@@ -477,6 +636,62 @@ async fn check_brush(path: &Path) -> EngineStatus {
 }
 
 async fn check_colmap(path: &Path, engines_root: &Path, probe_policy: ProbePolicy) -> EngineStatus {
+    check_colmap_with_cache(path, engines_root, probe_policy, false)
+        .await
+        .expect("waiting engine check always returns a status")
+}
+
+async fn check_colmap_with_cache(
+    path: &Path,
+    engines_root: &Path,
+    probe_policy: ProbePolicy,
+    nonblocking: bool,
+) -> Option<EngineStatus> {
+    let cache = colmap_health_cache();
+    let key = colmap_health_key(path, engines_root);
+    if probe_policy == ProbePolicy::Cached {
+        if let Some(status) = cache.fresh_status(&key) {
+            return Some(status);
+        }
+    }
+    let _guard = if nonblocking {
+        cache.gate.try_lock().ok()?
+    } else {
+        cache.gate.lock().await
+    };
+    let key = colmap_health_key(path, engines_root);
+    if probe_policy == ProbePolicy::Cached {
+        if let Some(status) = cache.fresh_status(&key) {
+            return Some(status);
+        }
+    }
+    let (status, pinned) = check_colmap_uncached(path, engines_root, probe_policy).await;
+    if let Some(acceleration) = status.acceleration.as_ref() {
+        append_acceleration_diagnostic(
+            ProbeDiagnosticKind::Outcome,
+            &format!(
+                "outcome={:?} backend={:?} devices={} reason={}",
+                acceleration.detection_state,
+                acceleration.backend,
+                acceleration.detected_nvidia_device_count,
+                bounded_diagnostic(&acceleration.reason)
+            ),
+            acceleration.detection_state == GpuDetectionState::TemporarilyUnavailable,
+            probe_policy == ProbePolicy::Task,
+        );
+    }
+    if key == colmap_health_key(path, engines_root) {
+        *cache.latest.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some((Instant::now(), key, status.clone(), pinned));
+    }
+    Some(status)
+}
+
+async fn check_colmap_uncached(
+    path: &Path,
+    engines_root: &Path,
+    probe_policy: ProbePolicy,
+) -> (EngineStatus, bool) {
     if !path.is_file() {
         let mut status = missing(EngineKind::Colmap, path);
         status.acceleration = Some(cpu_status(
@@ -485,7 +700,7 @@ async fn check_colmap(path: &Path, engines_root: &Path, probe_policy: ProbePolic
             None,
             requirements_or_default(engines_root),
         ));
-        return status;
+        return (status, false);
     }
     let manager = ProcessManager::new();
     let mut help = String::new();
@@ -523,28 +738,38 @@ async fn check_colmap(path: &Path, engines_root: &Path, probe_policy: ProbePolic
                 help.push_str(&command_help);
             }
             Err(error) => {
-                return EngineStatus {
-                    kind: EngineKind::Colmap,
-                    path: path.to_path_buf(),
-                    exists: true,
-                    can_start: false,
-                    version: None,
-                    cpu_only: None,
-                    acceleration: Some(cpu_status(
-                        AccelerationReasonCode::ColmapUnavailable,
-                        format!("COLMAP 无法启动：{error}"),
-                        None,
-                        requirements_or_default(engines_root),
-                    )),
-                    colmap_cli_family: None,
-                    detail: error.to_string(),
-                }
+                return (
+                    EngineStatus {
+                        kind: EngineKind::Colmap,
+                        path: path.to_path_buf(),
+                        exists: true,
+                        can_start: false,
+                        version: None,
+                        cpu_only: None,
+                        acceleration: Some(cpu_status(
+                            AccelerationReasonCode::ColmapUnavailable,
+                            format!("COLMAP 无法启动：{error}"),
+                            None,
+                            requirements_or_default(engines_root),
+                        )),
+                        colmap_cli_family: None,
+                        geometry_model: None,
+                        detail: error.to_string(),
+                    },
+                    false,
+                )
             }
         }
     }
 
     let cli_family = detect_cli_family(&feature_help, &matching_help);
-    let locked_build = super::colmap::is_locked_build(&feature_help);
+    // runtime.1 and runtime.2 print the same COLMAP version and source commit.
+    // A release build must not silently use the old PNG metadata reader.
+    let locked_build = super::colmap::is_locked_build(&feature_help)
+        && path
+            .parent()
+            .and_then(Path::parent)
+            .is_some_and(pinned_colmap_release);
     successful &= colmap_identity_accepted(locked_build);
     successful &= cli_family.is_some();
     #[cfg(target_os = "macos")]
@@ -627,21 +852,59 @@ async fn check_colmap(path: &Path, engines_root: &Path, probe_policy: ProbePolic
     } else {
         format!("{detail}；{}", ba.detail)
     };
-    EngineStatus {
-        kind: EngineKind::Colmap,
-        path: path.to_path_buf(),
-        exists: true,
-        can_start: successful,
-        version: first_line,
-        cpu_only,
-        acceleration: Some(acceleration),
-        colmap_cli_family: cli_family,
-        detail,
-    }
+    (
+        EngineStatus {
+            kind: EngineKind::Colmap,
+            path: path.to_path_buf(),
+            exists: true,
+            can_start: successful,
+            version: first_line,
+            cpu_only,
+            acceleration: Some(acceleration),
+            colmap_cli_family: cli_family,
+            geometry_model: None,
+            detail,
+        },
+        locked_build,
+    )
 }
 
 fn colmap_identity_accepted(locked_build: bool) -> bool {
     locked_build || cfg!(feature = "local-colmap")
+}
+
+pub(crate) fn pinned_colmap_release(dir: &Path) -> bool {
+    static LOCK: OnceLock<serde_json::Value> = OnceLock::new();
+    let lock = LOCK.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../engines/colmap-runtime.json"))
+            .expect("packaged COLMAP release lock must be valid JSON")
+    });
+    let platform = &lock["platforms"][std::env::consts::OS];
+    matches_release_file(
+        &dir.join("BUILD-INFO.json"),
+        platform["buildInfoSha256"].as_str(),
+    ) && matches_release_file(
+        &dir.join("SHA256SUMS"),
+        platform["integritySha256"].as_str(),
+    )
+}
+
+// Installation verifies the full payload. Runtime discovery need only check the
+// small, pinned release identities; do not hash the engine tree on each poll.
+fn matches_release_file(path: &Path, expected: Option<&str>) -> bool {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let Some(expected) = expected else {
+        return false;
+    };
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    const LIMIT: u64 = 1024 * 1024;
+    file.take(LIMIT + 1).read_to_end(&mut bytes).is_ok()
+        && bytes.len() as u64 <= LIMIT
+        && format!("{:x}", Sha256::digest(bytes)) == expected
 }
 
 fn colmap_command_has_required_options(command: &str, help: &str) -> bool {
@@ -718,17 +981,23 @@ pub async fn check_colmap_acceleration_cached(paths: &EnginePaths) -> ColmapAcce
     if crate::testing::enabled() {
         return crate::testing::acceleration().expect("E2E initialization");
     }
-    check_colmap(&paths.colmap, &paths.root, ProbePolicy::Cached)
-        .await
-        .acceleration
-        .unwrap_or_else(|| {
-            cpu_status(
-                AccelerationReasonCode::ColmapUnavailable,
-                "无法读取 COLMAP 加速状态，已使用 CPU".into(),
-                None,
-                requirements_or_default(&paths.root),
-            )
-        })
+    let Some(status) =
+        check_colmap_with_cache(&paths.colmap, &paths.root, ProbePolicy::Cached, true).await
+    else {
+        return transient_probe_status(
+            ProbeError::Failed,
+            requirements_or_default(&paths.root),
+            None,
+        );
+    };
+    status.acceleration.unwrap_or_else(|| {
+        cpu_status(
+            AccelerationReasonCode::ColmapUnavailable,
+            "无法读取 COLMAP 加速状态，已使用 CPU".into(),
+            None,
+            requirements_or_default(&paths.root),
+        )
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -783,12 +1052,16 @@ fn requirements_or_default(engines_root: &Path) -> AccelerationRequirements {
     load_requirements(engines_root).unwrap_or_else(|_| default_requirements())
 }
 
-fn load_requirements(engines_root: &Path) -> std::result::Result<AccelerationRequirements, String> {
-    let path = engines_root.join(if cfg!(target_os = "linux") {
+fn requirements_manifest_path(engines_root: &Path) -> PathBuf {
+    engines_root.join(if cfg!(target_os = "linux") {
         "manifest.linux.json"
     } else {
         "manifest.json"
-    });
+    })
+}
+
+fn load_requirements(engines_root: &Path) -> std::result::Result<AccelerationRequirements, String> {
+    let path = requirements_manifest_path(engines_root);
     let bytes =
         std::fs::read(&path).map_err(|error| format!("无法读取 {}：{error}", path.display()))?;
     let manifest: EngineManifest = serde_json::from_slice(&bytes)
@@ -851,7 +1124,7 @@ impl AccelerationProbeService {
         policy: ProbePolicy,
     ) -> ColmapAccelerationStatus {
         if policy == ProbePolicy::Cached {
-            if let Some(status) = self.fresh_status().await {
+            if let Some(status) = self.fresh_status(&requirements).await {
                 return status;
             }
         }
@@ -868,7 +1141,7 @@ impl AccelerationProbeService {
             self.run_lock.lock().await
         };
         if policy == ProbePolicy::Cached {
-            if let Some(status) = self.fresh_status().await {
+            if let Some(status) = self.fresh_status(&requirements).await {
                 return status;
             }
         }
@@ -880,21 +1153,12 @@ impl AccelerationProbeService {
                 Ok(devices) => {
                     let status = choose_acceleration(devices, requirements.clone());
                     self.state.lock().await.last_good = Some((Instant::now(), status.clone()));
-                    append_acceleration_diagnostic(&format!(
-                        "attempt={} outcome=success backend={:?} devices={}",
-                        attempt + 1,
-                        status.backend,
-                        status.detected_nvidia_device_count
-                    ));
                     return status;
                 }
                 Err(error) => {
                     last_error = error;
-                    append_acceleration_diagnostic(&format!(
-                        "attempt={} outcome={error:?}",
-                        attempt + 1
-                    ));
                     if !error.is_transient() {
+                        self.state.lock().await.last_good = None;
                         return probe_error_status(error, requirements);
                     }
                     if attempt + 1 < attempts {
@@ -907,18 +1171,23 @@ impl AccelerationProbeService {
         let cached = if policy == ProbePolicy::Task {
             None
         } else {
-            self.fresh_status().await
+            self.fresh_status(&requirements).await
         };
         transient_probe_status(last_error, requirements, cached)
     }
 
-    async fn fresh_status(&self) -> Option<ColmapAccelerationStatus> {
+    async fn fresh_status(
+        &self,
+        requirements: &AccelerationRequirements,
+    ) -> Option<ColmapAccelerationStatus> {
         self.state
             .lock()
             .await
             .last_good
             .as_ref()
-            .filter(|(recorded, _)| recorded.elapsed() <= ACCELERATION_CACHE_TTL)
+            .filter(|(recorded, status)| {
+                recorded.elapsed() <= ACCELERATION_CACHE_TTL && &status.requirements == requirements
+            })
             .map(|(_, status)| status.clone())
     }
 }
@@ -1155,7 +1424,12 @@ async fn probe_gpu_devices() -> std::result::Result<Vec<GpuDeviceInfo>, ProbeErr
         .into_iter()
         .find(|candidate| candidate.is_file());
     let Some(candidate) = candidate else {
-        append_acceleration_diagnostic("outcome=NotFound path=nvidia-smi");
+        append_acceleration_diagnostic(
+            ProbeDiagnosticKind::DeviceQuery,
+            "outcome=NotFound path=nvidia-smi",
+            false,
+            false,
+        );
         return Err(ProbeError::NotFound);
     };
     let manager = ProcessManager::new();
@@ -1173,35 +1447,55 @@ async fn probe_gpu_devices() -> std::result::Result<Vec<GpuDeviceInfo>, ProbeErr
     let result = match tokio::time::timeout(NVIDIA_SMI_TIMEOUT, &mut run).await {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => {
-            append_acceleration_diagnostic(&format!(
-                "path={} process_error={}",
-                candidate.display(),
-                bounded_diagnostic(&error.to_string())
-            ));
+            append_acceleration_diagnostic(
+                ProbeDiagnosticKind::DeviceQuery,
+                &format!(
+                    "path={} process_error={}",
+                    candidate.display(),
+                    bounded_diagnostic(&error.to_string())
+                ),
+                true,
+                false,
+            );
             return Err(ProbeError::Failed);
         }
         Err(_) => {
             manager.cancel();
             let _ = run.await;
-            append_acceleration_diagnostic(&format!(
-                "path={} timeout_ms={}",
-                candidate.display(),
-                NVIDIA_SMI_TIMEOUT.as_millis()
-            ));
+            append_acceleration_diagnostic(
+                ProbeDiagnosticKind::DeviceQuery,
+                &format!(
+                    "path={} timeout_ms={}",
+                    candidate.display(),
+                    NVIDIA_SMI_TIMEOUT.as_millis()
+                ),
+                true,
+                false,
+            );
             return Err(ProbeError::Timeout);
         }
     };
-    append_acceleration_diagnostic(&format!(
-        "path={} exit={:?} stdout={} stderr={}",
-        candidate.display(),
-        result.exit_code,
-        bounded_diagnostic(&result.stdout),
-        bounded_diagnostic(&result.stderr)
-    ));
-    if !result.success {
-        return Err(ProbeError::Failed);
-    }
-    parse_nvidia_smi_csv(&result.stdout)
+    let parsed = if result.success {
+        parse_nvidia_smi_csv(&result.stdout)
+    } else {
+        Err(ProbeError::Failed)
+    };
+    append_acceleration_diagnostic(
+        ProbeDiagnosticKind::DeviceQuery,
+        &format!(
+            "path={} exit={:?} stdout={} stderr={}",
+            candidate.display(),
+            result.exit_code,
+            bounded_diagnostic(&result.stdout),
+            bounded_diagnostic(&result.stderr)
+        ),
+        parsed
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.is_transient()),
+        false,
+    );
+    parsed
 }
 
 fn bounded_diagnostic(value: &str) -> String {
@@ -1234,9 +1528,22 @@ fn acceleration_diagnostic_path() -> Option<PathBuf> {
     root.map(|root| root.join("SplatStudio").join("engine-health.log"))
 }
 
-fn append_acceleration_diagnostic(message: &str) {
+fn append_acceleration_diagnostic(
+    kind: ProbeDiagnosticKind,
+    message: &str,
+    transient: bool,
+    force: bool,
+) {
     use std::io::Write;
 
+    static HISTORY: OnceLock<std::sync::Mutex<ProbeDiagnosticHistory>> = OnceLock::new();
+    let mut history = HISTORY
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if !history.should_log(kind, message, Instant::now(), transient, force) {
+        return;
+    }
     let Some(path) = acceleration_diagnostic_path() else {
         return;
     };
@@ -1557,6 +1864,58 @@ mod tests {
     }
 
     #[test]
+    fn repeated_probe_logs_are_bounded_without_hiding_changes_or_task_checks() {
+        let mut history = ProbeDiagnosticHistory::default();
+        let now = Instant::now();
+        let kind = ProbeDiagnosticKind::Outcome;
+        assert!(history.should_log(kind, "ready", now, false, false));
+        assert!(!history.should_log(kind, "ready", now + Duration::from_secs(900), false, false));
+        assert!(history.should_log(kind, "timeout", now, true, false));
+        assert!(!history.should_log(kind, "timeout", now + Duration::from_secs(299), true, false));
+        assert!(history.should_log(
+            kind,
+            "timeout",
+            now + ACCELERATION_ERROR_LOG_INTERVAL,
+            true,
+            false
+        ));
+        assert!(history.should_log(kind, "ready", now + Duration::from_secs(301), false, false));
+        assert!(history.should_log(kind, "ready", now + Duration::from_secs(302), false, true));
+        assert!(history.should_log(ProbeDiagnosticKind::DeviceQuery, "ready", now, false, false));
+    }
+
+    #[tokio::test]
+    async fn planning_probe_does_not_reuse_a_different_requirement_set() {
+        let service = AccelerationProbeService::default();
+        let original = requirements();
+        service.state.lock().await.last_good = Some((
+            Instant::now(),
+            choose_acceleration(vec![device(0, "580.00", "8.6")], original.clone()),
+        ));
+        assert!(service.fresh_status(&original).await.is_some());
+        let changed = AccelerationRequirements {
+            minimum_compute_capability: "9.0".into(),
+            ..original
+        };
+        assert!(service.fresh_status(&changed).await.is_none());
+    }
+
+    #[test]
+    fn planning_health_key_tracks_executable_and_manifest_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let executable = root.path().join("colmap");
+        let before = colmap_health_key(&executable, root.path());
+        std::fs::write(&executable, b"binary").unwrap();
+        let installed = colmap_health_key(&executable, root.path());
+        assert_ne!(before, installed);
+        std::fs::write(requirements_manifest_path(root.path()), b"manifest").unwrap();
+        let configured = colmap_health_key(&executable, root.path());
+        assert_ne!(installed, configured);
+        std::fs::write(&executable, b"different executable").unwrap();
+        assert_ne!(configured, colmap_health_key(&executable, root.path()));
+    }
+
+    #[test]
     fn requires_the_complete_locked_cuda_runtime_set() {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(directory.path().join("cudart64_12.dll"), []).unwrap();
@@ -1583,6 +1942,27 @@ mod tests {
     #[test]
     fn locked_colmap_identity_is_always_accepted() {
         assert!(colmap_identity_accepted(true));
+    }
+
+    #[test]
+    fn release_metadata_is_required_and_refreshes_the_probe_identity() {
+        use sha2::{Digest, Sha256};
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("colmap");
+        let exe = dir.join("bin").join("colmap");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        let before = colmap_health_key(&exe, root.path());
+        let info = dir.join("BUILD-INFO.json");
+        let old = br#"{"colmapVersion":"4.2.1","runtimeRevision":1}"#;
+        let new = br#"{"colmapVersion":"4.2.1","runtimeRevision":2}"#;
+        let pin = format!("{:x}", Sha256::digest(new));
+        assert!(!matches_release_file(&info, Some(&pin)));
+        std::fs::write(&info, old).unwrap();
+        assert_ne!(before, colmap_health_key(&exe, root.path()));
+        assert!(!matches_release_file(&info, Some(&pin)));
+        std::fs::write(&info, new).unwrap();
+        assert!(matches_release_file(&info, Some(&pin)));
+        assert!(!pinned_colmap_release(&dir));
     }
 
     #[test]

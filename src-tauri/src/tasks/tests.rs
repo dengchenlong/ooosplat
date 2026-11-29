@@ -22,6 +22,47 @@ async fn new_colmap_tasks_are_rejected_without_registering_an_execution() {
 }
 
 #[tokio::test]
+async fn create_rejects_one_image_only_at_new_task_admission() {
+    let root = tempfile::tempdir().unwrap();
+    let images = root.path().join("images");
+    std::fs::create_dir(&images).unwrap();
+    let photo = images.join("one.png");
+    image::RgbImage::new(32, 24).save(&photo).unwrap();
+    let service = TaskService::at(root.path().join("registry"));
+    for (path, parameters) in [
+        (images.clone(), None),
+        (photo.clone(), None),
+        (
+            photo.clone(),
+            Some(
+                serde_json::json!({"inputs":{"mode":"materials","items":[{"id":"one","source":{"kind":"images","paths":[photo]},"projection":"perspective"}]}}),
+            ),
+        ),
+    ] {
+        let error = service
+            .create(
+                None,
+                path,
+                Quality::Fast,
+                root.path().join("projects"),
+                true,
+                "gui",
+                None,
+                parameters,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "INSUFFICIENT_IMAGES");
+        assert_eq!(
+            error.reason,
+            Some(crate::error::InputAdmissionReason::InsufficientImages)
+        );
+    }
+    assert!(service.all().await.unwrap().is_empty());
+    assert!(!root.path().join("projects").exists());
+}
+
+#[tokio::test]
 async fn colmap_import_disable_does_not_block_saved_preproject_continuation_or_idempotency() {
     let (root, service, task) = fixture().await;
     let model = root.path().join("saved-model");
@@ -87,7 +128,7 @@ async fn colmap_import_disable_does_not_block_saved_preproject_continuation_or_i
 #[tokio::test]
 async fn ba_scope_is_frozen_before_project_creation_and_old_reservations_keep_their_identity() {
     use sha2::{Digest, Sha256};
-    for version in [None, Some(crate::pipeline::ba_policy::VERSION)] {
+    for version in [None, Some(1), Some(2), Some(3), Some(4), Some(5)] {
         let (root, service, task) = fixture().await;
         assert_eq!(
             task.ba_policy_version,
@@ -281,6 +322,7 @@ async fn new_camera_policy_rejects_mixed_image_dimensions_before_registering_a_t
             .save(images.join("b.png"))
             .unwrap();
         let parameters = explicit_inputs.then(|| serde_json::json!({
+            "generationPolicy":{"geometryAssistanceEnabled":false},
             "inputs": GenerationInputs::Materials { items: vec![MaterialInput {
                 id: "photos".into(), source: InputSource::ImageFolder { path: images.clone() },
                 identity: None, projection: crate::video::panorama::VideoProjection::Perspective,
@@ -324,6 +366,7 @@ async fn new_camera_policy_accepts_orientation_swapped_dimensions_for_all_image_
             .save(images.join("portrait.png"))
             .unwrap();
         let parameters = explicit_inputs.then(|| serde_json::json!({
+            "generationPolicy":{"geometryAssistanceEnabled":false},
             "inputs": GenerationInputs::Materials { items: vec![MaterialInput {
                 id: "photos".into(), source: InputSource::Images { paths: vec![
                     images.join("landscape.png"), images.join("portrait.png")
@@ -354,6 +397,70 @@ async fn new_camera_policy_accepts_orientation_swapped_dimensions_for_all_image_
         assert_eq!(service.all().await.unwrap().len(), 1);
         assert!(!root.path().join("projects").exists());
     }
+}
+
+#[tokio::test]
+async fn geometry_admission_requires_a_verified_runtime_only_for_enabled_new_material_tasks() {
+    use crate::pipeline::inputs::{GenerationInputs, InputSource, MaterialInput};
+    let root = tempfile::tempdir().unwrap();
+    let photos = root.path().join("images");
+    std::fs::create_dir(&photos).unwrap();
+    for name in ["a.png", "b.png"] {
+        image::RgbImage::new(4, 3).save(photos.join(name)).unwrap();
+    }
+    let inputs = GenerationInputs::Materials {
+        items: vec![MaterialInput {
+            id: "photos".into(),
+            source: InputSource::ImageFolder {
+                path: photos.clone(),
+            },
+            identity: None,
+            projection: crate::video::panorama::VideoProjection::Perspective,
+            image_matching_strategy: Default::default(),
+            camera_relation: None,
+            confirmed_small_images: true,
+            confirmed_image_order: true,
+            frame_removal_fps: None,
+        }],
+    };
+    let service = TaskService::at(root.path().join("registry"));
+    let engines = EnginePaths::from_root(root.path().join("missing-engines"));
+    let projects = root.path().join("projects");
+    for policy in [
+        serde_json::json!({}),
+        serde_json::json!({"geometryAssistanceEnabled":true}),
+    ] {
+        let error = service
+            .create_with_engines(
+                None,
+                photos.clone(),
+                Quality::Fast,
+                projects.clone(),
+                true,
+                "gui",
+                None,
+                Some(serde_json::json!({"inputs":inputs,"generationPolicy":policy})),
+                engines.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "GEOMETRY_UNAVAILABLE");
+        assert!(service.all().await.unwrap().is_empty());
+        assert!(!projects.exists());
+    }
+    let created = service.create_with_engines(None, photos, Quality::Fast,
+        projects.clone(), true, "gui", None,
+        Some(serde_json::json!({"inputs":inputs,"generationPolicy":{"geometryAssistanceEnabled":false}})),
+        engines).await.unwrap();
+    assert_eq!(
+        created
+            .generation_policy
+            .unwrap()
+            .geometry_assistance_enabled,
+        Some(false)
+    );
+    assert_eq!(service.all().await.unwrap().len(), 1);
+    assert!(!projects.exists());
 }
 
 #[tokio::test]
@@ -1002,6 +1109,8 @@ async fn manual_retry_before_project_creation_starts_a_new_run_without_changing_
     let preserved_policy = crate::pipeline::generation_policy::GenerationPolicy {
         version: 5,
         auto_retry_enabled: false,
+        geometry_assistance_enabled: None,
+        geometry_view_policy: None,
         frame_sampling_ratio: Some(0.5),
         frame_sampling_fps: None,
     };
@@ -1079,6 +1188,8 @@ async fn failed_retry_uses_the_saved_v5_checkpoint_policy_and_configuration() {
     let policy = crate::pipeline::generation_policy::GenerationPolicy {
         version: 5,
         auto_retry_enabled: false,
+        geometry_assistance_enabled: None,
+        geometry_view_policy: None,
         frame_sampling_ratio: Some(0.4),
         frame_sampling_fps: None,
     };
@@ -1157,6 +1268,8 @@ async fn all_stop_reasons_continue_with_saved_actual_recipe_and_spent_allowances
         let policy = crate::pipeline::generation_policy::GenerationPolicy {
             version: 5,
             auto_retry_enabled: true,
+            geometry_assistance_enabled: None,
+            geometry_view_policy: None,
             frame_sampling_ratio: Some(0.4),
             frame_sampling_fps: None,
         };
@@ -1289,6 +1402,8 @@ async fn stopped_tasks_without_a_project_continue_the_original_request_even_with
         let policy = crate::pipeline::generation_policy::GenerationPolicy {
             version: 5,
             auto_retry_enabled: false,
+            geometry_assistance_enabled: None,
+            geometry_view_policy: None,
             frame_sampling_ratio: Some(0.37),
             frame_sampling_fps: None,
         };
@@ -1459,6 +1574,7 @@ fn notification_run(service: &TaskService, id: Uuid) -> Uuid {
         error: None,
         brush_executions: Vec::new(),
         current_brush_execution: None,
+        run_observations: None,
         resolved_hardware: None,
     });
     run
@@ -1483,12 +1599,14 @@ async fn checkpoint_configuration_preserves_saved_generation_policies_in_memory_
     let cases = [
         (
             Some(GenerationPolicy::default()),
-            serde_json::json!({"version":7,"autoRetryEnabled":true,"frameSamplingRatio":null,"frameSamplingFps":null}),
+            serde_json::json!({"version":8,"autoRetryEnabled":true,"frameSamplingRatio":null,"frameSamplingFps":null}),
         ),
         (
             Some(GenerationPolicy {
                 version: 7,
                 auto_retry_enabled: false,
+                geometry_assistance_enabled: None,
+                geometry_view_policy: None,
                 frame_sampling_ratio: None,
                 frame_sampling_fps: None,
             }),
@@ -1498,6 +1616,8 @@ async fn checkpoint_configuration_preserves_saved_generation_policies_in_memory_
             Some(GenerationPolicy {
                 version: 7,
                 auto_retry_enabled: true,
+                geometry_assistance_enabled: None,
+                geometry_view_policy: None,
                 frame_sampling_ratio: Some(0.375),
                 frame_sampling_fps: None,
             }),
@@ -1507,6 +1627,8 @@ async fn checkpoint_configuration_preserves_saved_generation_policies_in_memory_
             Some(GenerationPolicy {
                 version: 7,
                 auto_retry_enabled: false,
+                geometry_assistance_enabled: None,
+                geometry_view_policy: None,
                 frame_sampling_ratio: None,
                 frame_sampling_fps: Some(7.5),
             }),
@@ -1516,6 +1638,8 @@ async fn checkpoint_configuration_preserves_saved_generation_policies_in_memory_
             Some(GenerationPolicy {
                 version: 5,
                 auto_retry_enabled: false,
+                geometry_assistance_enabled: None,
+                geometry_view_policy: None,
                 frame_sampling_ratio: Some(0.4),
                 frame_sampling_fps: None,
             }),
@@ -1574,6 +1698,8 @@ async fn stale_run_checkpoint_configuration_cannot_replace_current_generation_po
     checkpoint.generation_policy = Some(crate::pipeline::generation_policy::GenerationPolicy {
         version: 5,
         auto_retry_enabled: false,
+        geometry_assistance_enabled: None,
+        geometry_view_policy: None,
         frame_sampling_ratio: Some(0.4),
         frame_sampling_fps: None,
     });
@@ -2969,7 +3095,7 @@ async fn image_matching_request_survives_restart_and_cannot_change_on_retry() {
             .unwrap();
         let reopened = TaskService::at(root.path().join("registry"));
         let restored = reopened.get(task.task_id).await.unwrap();
-        let mut expected = Some(generation_parameters(Some(parameters)).unwrap());
+        let mut expected = Some(normalize_generation_parameters(Some(parameters), false).unwrap());
         sync_saved_camera_grouping_policy(
             &mut expected,
             Some(crate::pipeline::inputs::CAMERA_GROUPING_POLICY_VERSION),
@@ -3338,6 +3464,7 @@ async fn logs_are_bounded_incremental_and_detect_rewrite_and_wrong_execution() {
         error: None,
         brush_executions: Vec::new(),
         current_brush_execution: None,
+        run_observations: None,
         resolved_hardware: None,
     });
     let request = logs::LogRequest {
@@ -3424,6 +3551,7 @@ async fn cursors_do_not_leak_redacted_text_and_reject_cross_task_access() {
         error: None,
         brush_executions: Vec::new(),
         current_brush_execution: None,
+        run_observations: None,
         resolved_hardware: None,
     });
     let request = logs::LogRequest {
@@ -3847,7 +3975,8 @@ async fn task_start_reports_runner_metrics_for_generation_resume_and_reshoot() {
         );
         assert_eq!(p["initialReconstruction"]["points3d"], selected * 100);
         assert!(!p["brush"]["finalProfile"].is_null());
-        assert_eq!(p["brush"]["oomRetryUsed"], resume && enabled);
+        // This harness restores a validated checkpoint, not a new Brush invocation.
+        assert_eq!(p["brush"]["oomRetryUsed"], false);
         if resume && enabled {
             assert_ne!(p["brush"]["initialProfile"], p["brush"]["finalProfile"]);
         }
@@ -3951,6 +4080,7 @@ async fn log_cursor_authentication_rotation_and_global_line_limit_are_enforced()
         last_exit_code: None,
         brush_executions: Vec::new(),
         current_brush_execution: None,
+        run_observations: None,
         resolved_hardware: None,
     });
     let request = logs::LogRequest {

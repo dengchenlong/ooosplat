@@ -36,15 +36,7 @@ fn mapped_input(
     strategy: ImageMatchingStrategy,
     identity: String,
 ) -> GenerationInputs {
-    let source = if inspection.analysis.input_type == crate::project::ProjectInputType::Video {
-        InputSource::Video {
-            path: inspection.path.clone(),
-        }
-    } else {
-        InputSource::ImageFolder {
-            path: inspection.path.clone(),
-        }
-    };
+    let source = inspection.material_source();
     GenerationInputs::Materials {
         items: vec![MaterialInput {
             id: "input".into(),
@@ -110,6 +102,22 @@ pub(super) fn text(key: &str, count: u64) -> Value {
     json!({"zh-CN":read(zh),"en":read(en)})
 }
 impl Inspection {
+    pub(super) fn material_source(&self) -> InputSource {
+        let source = InputSource::from_supported_path(self.path.clone());
+        // The already-inspected media type is authoritative. In particular,
+        // an image folder must not become a video if it disappears before
+        // admission; the identity check will report that change.
+        if self.analysis.input_type == crate::project::ProjectInputType::Images
+            && matches!(&source, InputSource::Video { .. })
+        {
+            InputSource::ImageFolder {
+                path: self.path.clone(),
+            }
+        } else {
+            source
+        }
+    }
+
     pub fn questions(&self) -> Vec<Value> {
         materials::single_questions(self, None)
     }
@@ -210,10 +218,7 @@ pub(super) async fn inspect(tools: &McpTools, request: InspectRequest) -> Result
     }
     let identity = source_identity(&path)?;
     let policy = request.generation_policy.unwrap_or_default().validate()?;
-    let policy = GenerationPolicy {
-        version: crate::pipeline::generation_policy::VERSION,
-        ..policy
-    };
+    let policy = policy.for_new_task();
     let (core_id, material, source) = materials::inspect_single(
         tools,
         path.clone(),
@@ -235,6 +240,11 @@ pub(super) async fn inspect(tools: &McpTools, request: InspectRequest) -> Result
     }) {
         return Ok(old.clone());
     }
+    let mut projection_detection = material.projection_detection;
+    // A scalar inspection exposes the scalar source identity. Reuse the
+    // validated material analysis in the legacy planner instead of probing
+    // a still file as video or scanning image headers a second time.
+    projection_detection.source_identity = identity.clone();
     let analysis = InputAnalysis {
         input_type: if material.video.is_some() {
             crate::project::ProjectInputType::Video
@@ -243,7 +253,7 @@ pub(super) async fn inspect(tools: &McpTools, request: InspectRequest) -> Result
         },
         video: material.video,
         image_sequence: material.image_sequence,
-        projection_detection: material.projection_detection,
+        projection_detection,
     };
     if source_identity(&path)? != identity {
         return Err(ServiceError::new(
@@ -400,10 +410,8 @@ pub(super) async fn create(tools: &McpTools, args: Value) -> Result<Value> {
             ..Default::default()
         })
         .validate()?;
-    let policy = GenerationPolicy {
-        version: crate::pipeline::generation_policy::VERSION,
-        ..policy
-    };
+    let geometry_explicit = policy.geometry_assistance_enabled.is_some();
+    let policy = policy.for_new_task();
     let mut intent = serde_json::to_value(&request)?;
     intent.as_object_mut().unwrap().remove("preflight_id");
     intent.as_object_mut().unwrap().remove("client_request_id");
@@ -420,7 +428,14 @@ pub(super) async fn create(tools: &McpTools, args: Value) -> Result<Value> {
             .request_parameters
             .as_ref()
             .and_then(|p| p.get("mcp_intent"))
-            == Some(&intent)
+            .is_some_and(|saved| {
+                crate::pipeline::generation_policy::matches_creation_intent(
+                    saved,
+                    &intent,
+                    "generation_policy",
+                    geometry_explicit,
+                )
+            })
         {
             return public_task(old);
         }
@@ -433,9 +448,17 @@ pub(super) async fn create(tools: &McpTools, args: Value) -> Result<Value> {
             legacy["reshootOptions"] = serde_json::to_value(options)?;
             legacy["source_project_id"] = json!(request.source_project_id);
         }
-        if crate::tasks::camera_grouping_request_intent(&old.request_parameters)
-            == Some(crate::tasks::generation_parameters(Some(legacy))?)
-            && request.preflight_id.is_none()
+        let legacy = crate::tasks::generation_parameters(Some(legacy))?;
+        if crate::tasks::camera_grouping_request_intent(&old.request_parameters).is_some_and(
+            |saved| {
+                crate::pipeline::generation_policy::matches_creation_intent(
+                    &saved,
+                    &legacy,
+                    "generationPolicy",
+                    geometry_explicit,
+                )
+            },
+        ) && request.preflight_id.is_none()
             && request.input_source_identity.is_none()
             && serde_json::to_value(&request.answers)? == serde_json::to_value(Answers::default())?
         {
@@ -446,7 +469,6 @@ pub(super) async fn create(tools: &McpTools, args: Value) -> Result<Value> {
             "client_request_id already identifies different parameters",
         ));
     }
-    let gpu_selection = resolve_gpu_selection(tools, request.gpu_selection.clone(), None).await?;
     let inspection = inspect(
         tools,
         InspectRequest {
@@ -468,6 +490,15 @@ pub(super) async fn create(tools: &McpTools, args: Value) -> Result<Value> {
             "Input changed; inspect and confirm again.",
         ));
     }
+    crate::pipeline::inputs::GenerationInputCount {
+        images: inspection
+            .analysis
+            .image_sequence
+            .as_ref()
+            .map_or(0, |i| i.image_count),
+        has_video: inspection.analysis.video.is_some(),
+    }
+    .require_minimum(inspection.source.is_some())?;
     let mut answers = request.answers;
     if let Some(options) = &request.reshoot_options {
         if options.source_identity != inspection.source.as_ref().unwrap().source_identity
@@ -494,16 +525,7 @@ pub(super) async fn create(tools: &McpTools, args: Value) -> Result<Value> {
             "Input changed during admission",
         ));
     }
-    let input_source = if inspection.analysis.input_type == crate::project::ProjectInputType::Video
-    {
-        InputSource::Video {
-            path: inspection.path.clone(),
-        }
-    } else {
-        InputSource::ImageFolder {
-            path: inspection.path.clone(),
-        }
-    };
+    let input_source = inspection.material_source();
     let material_identity = input_source.identity()?;
     let inputs = mapped_input(
         &inspection,
@@ -514,7 +536,15 @@ pub(super) async fn create(tools: &McpTools, args: Value) -> Result<Value> {
     );
     // Shared per-material validation, not the obsolete scalar source/input
     // projection equality check. Mixed sources use their real camera models.
-    crate::pipeline::inputs::validate(&tools.engines, &inputs, request.quality, policy).await?;
+    crate::pipeline::inputs::validate_for_task(
+        &tools.engines,
+        &inputs,
+        request.quality,
+        policy,
+        inspection.source.is_some(),
+    )
+    .await?;
+    let gpu_selection = resolve_gpu_selection(tools, request.gpu_selection.clone(), None).await?;
     if source_identity(&inspection.path)? != inspection.identity {
         return Err(ServiceError::new(
             "INPUT_CHANGED",
@@ -531,7 +561,7 @@ pub(super) async fn create(tools: &McpTools, args: Value) -> Result<Value> {
     let settings = crate::project::catalog::load_settings().await?;
     let task = tools
         .tasks
-        .create(
+        .create_with_engines(
             None,
             inspection.path,
             request.quality,
@@ -540,6 +570,7 @@ pub(super) async fn create(tools: &McpTools, args: Value) -> Result<Value> {
             "mcp",
             Some(request.client_request_id),
             Some(parameters),
+            tools.engines.clone(),
         )
         .await?;
     if let Some(id) = request.source_project_id {

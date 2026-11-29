@@ -139,6 +139,8 @@ impl GaussianCrop {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GaussianEditing {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub culling_threshold: Option<u32>,
     #[serde(default)]
     pub crop: Option<GaussianCrop>,
     #[serde(default)]
@@ -362,6 +364,8 @@ pub struct FrameState {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrushTrainingCheckpoint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry: Option<Box<crate::pipeline::geometry_supervision::GeometryCheckpoint>>,
     /// Absent in existing projects: keep their historical ordinary/reshoot
     /// command-line semantics rather than silently changing Alpha handling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -385,6 +389,8 @@ pub struct BrushTrainingCheckpoint {
     pub oom_retry_used: bool,
     #[serde(default)]
     pub oom_retry_started: bool,
+    /// As recorded by the creating runtime. New decisions use Brush's terminal
+    /// confirmed count; old checkpoints are not reclassified or recalculated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oom_retry_source_count: Option<u64>,
 }
@@ -503,8 +509,7 @@ pub struct PipelineStateFile {
     #[serde(default)]
     pub image_matching_strategy: ImageMatchingStrategy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) temporary_png_focal:
-        Option<crate::video::temporary_png_focal_workaround::Checkpoint>,
+    pub(crate) temporary_png_focal: Option<crate::pipeline::legacy_focal_cache::Checkpoint>,
     #[serde(default = "legacy_video_projection")]
     pub video_projection: crate::video::panorama::VideoProjection,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -987,6 +992,7 @@ mod tests {
         .validate()
         .is_err());
         assert!(GaussianEditing {
+            culling_threshold: None,
             crop: Some(crop),
             revision: 1,
             source_splat_count: 9,

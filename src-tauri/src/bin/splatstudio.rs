@@ -24,6 +24,9 @@ struct Cli {
 struct PolicyArgs {
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     auto_retry: bool,
+    /// Experimental depth and normal assistance. Disable for RGB-only training.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    geometry_assistance: bool,
     /// Fraction of source frames for the first extraction (0.001..=1).
     #[arg(long)]
     frame_sampling_ratio: Option<f64>,
@@ -35,6 +38,7 @@ impl PolicyArgs {
     fn policy(&self) -> Result<ooo_splat::pipeline::generation_policy::GenerationPolicy> {
         ooo_splat::pipeline::generation_policy::GenerationPolicy {
             auto_retry_enabled: self.auto_retry,
+            geometry_assistance_enabled: Some(self.geometry_assistance),
             frame_sampling_ratio: self.frame_sampling_ratio,
             frame_sampling_fps: self.frame_sampling_fps,
             ..Default::default()
@@ -301,6 +305,10 @@ async fn execute(cli: Cli) -> Result<()> {
                     analyses.push(a);
                 }
             }
+            if !inspect {
+                validate_for_task(&engines, &inputs, quality, policy, source_project.is_some())
+                    .await?;
+            }
             let mut settings = ooo_splat::project::catalog::load_settings().await?;
             let gpu_inventory =
                 ooo_splat::engines::gpu_selection::inventory(&engines, true).await?;
@@ -374,7 +382,6 @@ async fn execute(cli: Cli) -> Result<()> {
                     "CONFIRMATION_REQUIRED: multiple GPUs are available; pass --gpu <device-id>. Options: {options}"
                 ))
             })?;
-            validate(&engines, &inputs, quality, policy).await?;
             if source_project.is_some() {
                 let GenerationInputs::Materials { items } = &inputs else {
                     return Err(SplatError::Process(
@@ -422,7 +429,7 @@ async fn execute(cli: Cli) -> Result<()> {
                 .with_run_lock(ooo_splat::tasks::TaskService::desktop_execution_lock()?);
             let request = serde_json::json!({"inputs":inputs,"generationPolicy":policy,"source_project_id":source_project,"reshootOptions":options,"gpuSelection":gpu_selection});
             let task = service
-                .create(
+                .create_with_engines(
                     None,
                     inputs.primary_path().to_path_buf(),
                     quality,
@@ -431,6 +438,7 @@ async fn execute(cli: Cli) -> Result<()> {
                     "cli",
                     None,
                     Some(request),
+                    engines.clone(),
                 )
                 .await
                 .map_err(|e| SplatError::Process(e.to_string()))?;

@@ -45,6 +45,51 @@ describe("preview edit persistence", () => {
     expect(state().deletedMask).toEqual(new Uint8Array([4]));
   });
 
+  it("saves a trial one-vote threshold only at a save barrier, separately from manual deletions", async () => {
+    writer.destroy();
+    state().load({ ...state().descriptor!, culling: { token: "session", defaultThreshold: 2, maximumThreshold: 5 } });
+    state().setInitialDeletedMask(new Uint8Array([4]));
+    state().setInitialCulling("session", new Uint8Array([3]), new Uint8Array([3]));
+    writer = new PreviewEditPersistence("project");
+    vi.mocked(commitGaussianEditSave)
+      .mockResolvedValueOnce({ crop: null, revision: 1, sourceSplatCount: 8, deletedCount: 2, cullingThreshold: 2 })
+      .mockResolvedValueOnce({ crop: null, revision: 2, sourceSplatCount: 8, deletedCount: 2, cullingThreshold: 1 });
+    state().previewCulling("session", new Uint8Array([7]));
+    expect(beginGaussianEditSave).not.toHaveBeenCalled();
+    state().commitCulling("session", 1, new Uint8Array([7]));
+    await writer.flush(false, {saveCulling: false});
+    expect(saveGaussianTransform).not.toHaveBeenCalled();
+    expect(state().saveState).toBe("dirty");
+    state().undo(); state().redo();
+    await writer.flush(false, {saveCulling: false});
+    expect(beginGaussianEditSave).not.toHaveBeenCalled();
+    state().setSelectionMask(new Uint8Array([8])); state().deleteSelection();
+    await writer.flush(false, {saveCulling: false});
+    expect(beginGaussianEditSave).toHaveBeenCalledExactlyOnceWith("project", null, 0, 2);
+    expect(state().editing.cullingThreshold).toBe(1);
+    expect(state().saveState).toBe("dirty");
+    await writer.flush();
+    expect(beginGaussianEditSave).toHaveBeenLastCalledWith("project", null, 1, 1);
+    expect(commitGaussianEditSave).toHaveBeenLastCalledWith("save", new Uint8Array([12]));
+    expect(state().saveState).toBe("saved");
+    expect(state().automaticMask).toEqual(new Uint8Array([7]));
+  });
+
+  it("Reset All also restores an explicitly saved one-vote threshold on disk", async () => {
+    writer.destroy();
+    const descriptor = state().descriptor!;
+    state().load({ ...descriptor, editing: { ...state().editing, cullingThreshold: 1 },
+      culling: { token: "session", defaultThreshold: 2, maximumThreshold: 5 } });
+    state().setInitialCulling("session", new Uint8Array([7]), new Uint8Array([3]));
+    writer = new PreviewEditPersistence("project");
+    vi.mocked(commitGaussianEditSave).mockResolvedValue({ crop: null, revision: 1, sourceSplatCount: 8, deletedCount: 0, cullingThreshold: 2 });
+    state().resetAll();
+    await writer.flush(false, {saveCulling: false});
+    expect(beginGaussianEditSave).toHaveBeenCalledExactlyOnceWith("project", null, 0, 2);
+    expect(state().automaticMask).toEqual(new Uint8Array([3]));
+    expect(state().saveState).toBe("saved");
+  });
+
   it("serializes revisions and does not let an old writer update another project", async () => {
     let finish!: () => void;
     vi.mocked(saveGaussianTransform).mockImplementationOnce(async (_id, transform) => { await new Promise<void>(resolve => { finish = resolve; }); return transform; });

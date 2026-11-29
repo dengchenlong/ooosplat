@@ -289,6 +289,7 @@ pub enum ProjectLocation {
 
 #[derive(Debug, Clone)]
 struct GaussianPreviewSession {
+    culling: Option<CullingPreviewSession>,
     project_id: Uuid,
     asset_paths: Vec<PathBuf>,
     read_token: Option<Uuid>,
@@ -298,7 +299,26 @@ struct GaussianPreviewSession {
 }
 
 #[derive(Debug, Clone)]
+struct CullingPreviewSession {
+    token: Uuid,
+    geometry: crate::reconstruction::splat_transform::geometry_culling::GeometryPublication,
+    votes: PathBuf,
+    raw: PathBuf,
+    raw_modified: Option<std::time::SystemTime>,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CullingPreviewDescriptor {
+    token: Uuid,
+    default_threshold: u32,
+    maximum_threshold: u32,
+}
+
+#[derive(Debug, Clone)]
 struct GaussianEditSaveSession {
+    culling_threshold: Option<u32>,
     edit_id: Uuid,
     project_id: Uuid,
     base_revision: u64,
@@ -340,6 +360,8 @@ impl VideoOrientation {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GaussianPreviewDescriptor {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    culling: Option<CullingPreviewDescriptor>,
     project_id: Uuid,
     model_path: PathBuf,
     asset_path: PathBuf,
@@ -357,6 +379,8 @@ pub struct GaussianPreviewDescriptor {
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GaussianEditDraft {
+    #[serde(default)]
+    culling_threshold: Option<u32>,
     crop: Option<GaussianCrop>,
     base_revision: u64,
 }
@@ -585,8 +609,14 @@ pub async fn start_gui_inputs(
         ));
     }
     let engines = paths_for_app(&app);
-    crate::pipeline::inputs::validate(&engines, &inputs, quality, generation_policy.validate()?)
-        .await?;
+    crate::pipeline::inputs::validate_for_task(
+        &engines,
+        &inputs,
+        quality,
+        generation_policy.validate()?,
+        source_project_id.is_some(),
+    )
+    .await?;
     if let Some(id) = source_project_id {
         if matches!(
             inputs,
@@ -612,7 +642,7 @@ pub async fn start_gui_inputs(
     }
     let params = serde_json::json!({"inputs":inputs,"generationPolicy":generation_policy,"source_project_id":source_project_id,"reshootOptions":reshoot_options,"gpuSelection":gpu_selection});
     state
-        .create(
+        .create_with_engines(
             Some(workspace_task_id),
             inputs.primary_path().to_path_buf(),
             quality,
@@ -621,11 +651,16 @@ pub async fn start_gui_inputs(
             "gui",
             None,
             Some(params),
+            engines.clone(),
         )
         .await?;
     state
         .start(workspace_task_id, engines, Some(telemetry.inner().clone()))
         .await
+}
+
+fn is_still_image_input(input: &Path) -> bool {
+    input.is_dir() || (input.is_file() && crate::video::image_sequence::is_image_file(input))
 }
 
 pub(crate) async fn analyze_media(
@@ -641,12 +676,18 @@ pub(crate) async fn analyze_media(
     if let Some((_, value)) = cache.iter().find(|(key, _)| key == &identity) {
         return Ok(value.clone());
     }
-    let value = if input.is_dir() {
+    let value = if is_still_image_input(input) {
         let path = input.to_path_buf();
-        let analysis =
-            tokio::task::spawn_blocking(move || crate::video::image_projection::analyze(&path))
-                .await
-                .map_err(|e| SplatError::Process(e.to_string()))??;
+        let analysis_identity = identity.clone();
+        let analysis = tokio::task::spawn_blocking(move || {
+            if path.is_dir() {
+                crate::video::image_projection::analyze(&path)
+            } else {
+                crate::video::image_projection::analyze_files(&[path], analysis_identity, false)
+            }
+        })
+        .await
+        .map_err(|e| SplatError::Process(e.to_string()))??;
         InputAnalysis {
             input_type: ProjectInputType::Images,
             video: None,
@@ -693,7 +734,7 @@ pub async fn analyze_input(app: tauri::AppHandle, path: String) -> Result<InputA
     let engines = paths_for_app(&app);
     let input = Path::new(&path);
     let result = analyze_media(&engines, input).await;
-    if input.is_dir() {
+    if is_still_image_input(input) {
         result
     } else {
         video_preflight_diagnostics(&app, &engines.ffprobe, input, result).await
@@ -748,10 +789,15 @@ async fn input_analysis_for_plan(
     if let Some(previous) = previous {
         let shape_matches = match previous.input_type {
             ProjectInputType::Images => {
-                input.is_dir() && previous.image_sequence.is_some() && previous.video.is_none()
+                is_still_image_input(input)
+                    && previous.image_sequence.is_some()
+                    && previous.video.is_none()
             }
             ProjectInputType::Video => {
-                input.is_file() && previous.video.is_some() && previous.image_sequence.is_none()
+                input.is_file()
+                    && !is_still_image_input(input)
+                    && previous.video.is_some()
+                    && previous.image_sequence.is_none()
             }
         };
         if shape_matches
@@ -801,7 +847,18 @@ pub(crate) fn paths_for_app(app: &tauri::AppHandle) -> EnginePaths {
 
 #[tauri::command]
 pub async fn check_engines(app: tauri::AppHandle) -> Vec<EngineStatus> {
-    paths_for_app(&app).check_all().await
+    let paths = paths_for_app(&app);
+    let (mut statuses, model) = tokio::join!(
+        paths.check_all(),
+        crate::pipeline::geometry_supervision::check_model_health(&paths.brush),
+    );
+    if let Some(brush) = statuses
+        .iter_mut()
+        .find(|engine| engine.kind == crate::engines::EngineKind::Brush)
+    {
+        brush.geometry_model = Some(model);
+    }
+    statuses
 }
 
 #[tauri::command]
@@ -846,7 +903,7 @@ pub(crate) async fn plan_input(
     let samples = catalog::runtime_samples().await;
     let policy = generation_policy.unwrap_or_default().validate()?;
     let planner_enabled = true;
-    if input.is_dir() {
+    if is_still_image_input(&input) {
         let analysis = input_analysis_for_plan(engine_paths, &input, input_analysis).await?;
         let image_sequence = analysis
             .image_sequence
@@ -1787,6 +1844,7 @@ async fn wait_task_result(
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn create_gui_task(
+    app: tauri::AppHandle,
     state: State<'_, PipelineController>,
     path: String,
     quality: Quality,
@@ -1817,8 +1875,20 @@ pub async fn create_gui_task(
         .map(|v| Uuid::parse_str(&v))
         .transpose()
         .map_err(|_| crate::tasks::ServiceError::new("INVALID_ARGUMENT", "工作区任务 ID 无效"))?;
+    let policy = generation_policy.unwrap_or_default();
+    let projection = video_projection.unwrap_or_default();
+    let strategy = image_matching_strategy.unwrap_or_default();
+    let mut parameters = serde_json::json!({"videoProjection":projection, "videoSourceIdentity":video_source_identity, "imageMatchingStrategy":strategy, "generationPolicy":policy, "gpuSelection":gpu_selection});
+    if policy.geometry_assistance_enabled.is_some() {
+        parameters["inputs"] = serde_json::to_value(legacy_gui_materials(
+            PathBuf::from(&path),
+            projection,
+            strategy,
+            None,
+        )?)?;
+    }
     state
-        .create(
+        .create_with_engines(
             id,
             path.into(),
             quality,
@@ -1826,9 +1896,36 @@ pub async fn create_gui_task(
             planner_enabled.unwrap_or(true),
             "gui",
             None,
-            Some(serde_json::json!({"videoProjection":video_projection.unwrap_or_default(), "videoSourceIdentity":video_source_identity, "imageMatchingStrategy":image_matching_strategy.unwrap_or_default(), "generationPolicy":generation_policy.unwrap_or_default(), "gpuSelection":gpu_selection})),
+            Some(parameters),
+            paths_for_app(&app),
         )
         .await
+}
+
+// Old saved drafts may still use the single-path GUI transport. The current
+// UI already collected its projection, small-image and ordering answers.
+// Route an explicit assistance choice to the shared material executor.
+fn legacy_gui_materials(
+    path: PathBuf,
+    projection: crate::video::panorama::VideoProjection,
+    image_matching_strategy: crate::project::ImageMatchingStrategy,
+    camera_relation: Option<crate::pipeline::reshoot::CameraRelation>,
+) -> Result<crate::pipeline::inputs::GenerationInputs> {
+    let source = crate::pipeline::inputs::InputSource::from_supported_path(path);
+    let identity = source.identity()?;
+    Ok(crate::pipeline::inputs::GenerationInputs::Materials {
+        items: vec![crate::pipeline::inputs::MaterialInput {
+            id: "input".into(),
+            source,
+            identity: Some(identity),
+            projection,
+            image_matching_strategy,
+            camera_relation,
+            confirmed_small_images: true,
+            confirmed_image_order: true,
+            frame_removal_fps: None,
+        }],
+    })
 }
 #[tauri::command]
 pub async fn start_gui_task(
@@ -1958,7 +2055,7 @@ pub async fn start_pipeline(
             PipelineCommandError::from(SplatError::Process("工作区任务 ID 无效".into()))
         })?;
     let task = state
-        .create(
+        .create_with_engines(
             id,
             path.into(),
             quality,
@@ -1967,6 +2064,7 @@ pub async fn start_pipeline(
             "gui",
             None,
             None,
+            paths_for_app(&app),
         )
         .await
         .map_err(service_command_error)?;
@@ -2178,6 +2276,9 @@ async fn create_preview_asset(project_root: &Path, source: &Path) -> Result<Path
 }
 
 async fn discard_preview_asset(app: &tauri::AppHandle, session: GaussianPreviewSession) {
+    if let Some(culling) = &session.culling {
+        culling.cancel.cancel();
+    }
     // `forbid_file` is permanent for the lifetime of this Tauri scope. It is therefore only safe
     // for the unique session alias, never for final.ply, which must be previewable again later.
     let parent = session
@@ -2210,7 +2311,7 @@ pub async fn prepare_gaussian_preview(
         ));
     }
     let id = parse_project_id(&project_id)?;
-    let (project_root, path, metadata) = catalog::registered_final_ply_for_project(id).await?;
+    let (project_root, path, metadata) = catalog::registered_editable_ply_for_project(id).await?;
     let reference_root = project_root.clone();
     let imported = metadata.imported.is_some();
     let (reference_view, reference_view_unavailable) = tokio::task::spawn_blocking(move || {
@@ -2220,7 +2321,29 @@ pub async fn prepare_gaussian_preview(
     .unwrap_or((None, Some("unavailable")));
     let info = inspect_gaussian_ply(&path)?;
     let transform = metadata.transform.validate()?;
-    let editing = metadata.editing.validate(info.splat_count)?;
+    let mut editing = metadata.editing.validate(info.splat_count)?;
+    editing.culling_threshold =
+        catalog::culling_threshold(&project_root, editing.culling_threshold)?;
+    let culling = if let Some(geometry) = catalog::geometry_publication(&project_root)? {
+        let votes =
+            crate::pipeline::geometry_supervision::owned(&project_root, &geometry.votes_path)?;
+        let token = Uuid::new_v4();
+        Some(CullingPreviewSession {
+            token,
+            geometry,
+            votes,
+            raw: path.clone(),
+            raw_modified: path.metadata()?.modified().ok(),
+            cancel: tokio_util::sync::CancellationToken::new(),
+        })
+    } else {
+        None
+    };
+    let culling_descriptor = culling.as_ref().map(|c| CullingPreviewDescriptor {
+        token: c.token,
+        default_threshold: c.geometry.default_threshold,
+        maximum_threshold: c.geometry.maximum_threshold,
+    });
     let edit_mask = read_mask(&project_root, editing).map_err(|error| {
         SplatError::Process(format!(
             "Gaussian 编辑数据已损坏或与源文件不兼容：{error}。可在预览中重置编辑状态后恢复。"
@@ -2270,6 +2393,7 @@ pub async fn prepare_gaussian_preview(
         None
     };
     *state.active.lock().await = Some(GaussianPreviewSession {
+        culling,
         project_id: id,
         asset_paths,
         read_token,
@@ -2283,6 +2407,7 @@ pub async fn prepare_gaussian_preview(
     });
 
     Ok(GaussianPreviewDescriptor {
+        culling: culling_descriptor,
         project_id: id,
         model_path: preview_client_path(&path),
         asset_path: preview_client_path(&asset_path),
@@ -2296,6 +2421,61 @@ pub async fn prepare_gaussian_preview(
         reference_view,
         reference_view_unavailable,
     })
+}
+
+#[tauri::command]
+pub async fn read_gaussian_culling_mask(
+    state: State<'_, PreviewController>,
+    project_id: String,
+    token: Uuid,
+    threshold: u32,
+) -> Result<tauri::ipc::Response> {
+    let id = parse_project_id(&project_id)?;
+    let session = state
+        .active
+        .lock()
+        .await
+        .as_ref()
+        .filter(|s| s.project_id == id)
+        .and_then(|s| s.culling.clone())
+        .filter(|s| s.token == token)
+        .ok_or_else(|| SplatError::Process("Gaussian preview session ended".into()))?;
+    if !session.geometry.allows_edit_threshold(threshold) {
+        return Err(SplatError::Process("Invalid geometry threshold".into()));
+    }
+    let bytes = tokio::task::spawn_blocking(move || {
+        let meta = session.raw.metadata()?;
+        if meta.len() != session.geometry.raw_size
+            || meta.modified().ok() != session.raw_modified
+            || crate::video::panorama::fingerprint_cancellable(&session.votes, &session.cancel)?
+                != session.geometry.votes_sha256
+        {
+            return Err(SplatError::Process(
+                "Geometry preview source changed".into(),
+            ));
+        }
+        crate::reconstruction::splat_transform::geometry_culling::mask_from_versioned_votes(
+            &session.votes,
+            session.geometry.raw_count,
+            threshold,
+            session.geometry.version,
+            &session.cancel,
+        )
+    })
+    .await
+    .map_err(|e| SplatError::Process(e.to_string()))??;
+    if !state
+        .active
+        .lock()
+        .await
+        .as_ref()
+        .filter(|s| s.project_id == id)
+        .and_then(|s| s.culling.as_ref())
+        .is_some_and(|s| s.token == token)
+    {
+        return Err(SplatError::Process("Gaussian preview session ended".into()));
+    }
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[tauri::command]
@@ -2442,9 +2622,13 @@ pub async fn begin_gaussian_edit_save(
     let _lifecycle = state.lifecycle.lock().await;
     let project_id = parse_project_id(&project_id)?;
     model_export::ensure_editable(&state, project_id).await?;
-    let (_, source, metadata) = catalog::registered_final_ply_for_project(project_id).await?;
+    let (root, source, metadata) = catalog::registered_editable_ply_for_project(project_id).await?;
     let info = inspect_gaussian_ply(&source)?;
     let current = metadata.editing.validate(info.splat_count)?;
+    let culling_threshold = catalog::culling_threshold(
+        &root,
+        edit_state.culling_threshold.or(current.culling_threshold),
+    )?;
     if current.revision != edit_state.base_revision {
         return Err(SplatError::Process(format!(
             "Gaussian 编辑状态已更新（当前修订 {}，提交基于 {}），请重新加载后再试",
@@ -2472,6 +2656,7 @@ pub async fn begin_gaussian_edit_save(
     let edit_id = Uuid::new_v4();
     let next_revision = current.revision.saturating_add(1);
     *active = Some(GaussianEditSaveSession {
+        culling_threshold,
         edit_id,
         project_id,
         base_revision: current.revision,
@@ -2524,13 +2709,14 @@ pub async fn commit_gaussian_edit_save(
     let deleted_count = count_deleted(mask, session.splat_count)?;
     let _write_guard = state.metadata_write.lock().await;
     let (root, _, mut metadata) =
-        catalog::registered_final_ply_for_project(session.project_id).await?;
+        catalog::registered_editable_ply_for_project(session.project_id).await?;
     if metadata.editing.revision != session.base_revision {
         return Err(SplatError::Process(
             "保存期间编辑状态已发生变化，请重新加载".into(),
         ));
     }
     let editing = GaussianEditing {
+        culling_threshold: session.culling_threshold,
         crop: session.crop,
         revision: session.next_revision,
         source_splat_count: session.splat_count,
@@ -2571,10 +2757,11 @@ pub async fn reset_gaussian_edits(
     }
     drop(active);
     let _write_guard = state.metadata_write.lock().await;
-    let (root, source, mut metadata) = catalog::registered_final_ply_for_project(id).await?;
+    let (root, source, mut metadata) = catalog::registered_editable_ply_for_project(id).await?;
     let splat_count = inspect_gaussian_ply(&source)?.splat_count;
     metadata.schema_version = crate::project::metadata::schema_version();
     metadata.editing = GaussianEditing {
+        culling_threshold: catalog::culling_threshold(&root, None)?,
         source_splat_count: splat_count,
         ..GaussianEditing::default()
     };
@@ -2615,7 +2802,7 @@ pub async fn export_transformed_gaussian(
     let id = parse_project_id(&project_id)?;
     let transform = transform.validate()?;
     let _export_guard = state.export.lock().await;
-    let (root, source, metadata) = catalog::registered_final_ply_for_project(id).await?;
+    let (root, source, metadata) = catalog::registered_editable_ply_for_project(id).await?;
     let source_info = inspect_gaussian_ply(&source)?;
     let editing = metadata.editing.validate(source_info.splat_count)?;
     if edit_revision.is_some_and(|revision| revision != editing.revision) {
@@ -2624,9 +2811,9 @@ pub async fn export_transformed_gaussian(
             edit_revision, editing.revision
         )));
     }
-    let mask = read_mask(&root, editing)?;
     let emitter = app.clone();
     let (path, info) = tokio::task::spawn_blocking(move || {
+        let mask = catalog::effective_edit_mask(&root, editing)?;
         export_transformed_ply_with_edits(
             &source,
             &root,
@@ -3840,8 +4027,20 @@ pub async fn start_gui_reshoot(
         .map(|v| Uuid::parse_str(&v))
         .transpose()
         .map_err(|_| crate::tasks::ServiceError::new("INVALID_ARGUMENT", "工作区任务 ID 无效"))?;
+    let mut parameters = serde_json::json!({"source_project_id":source, "reshootOptions":request.reshoot_options, "generationPolicy":policy, "gpuSelection":request.gpu_selection});
+    if policy.geometry_assistance_enabled.is_some() {
+        let options = request.reshoot_options.as_ref().ok_or_else(|| {
+            crate::tasks::ServiceError::new("CONFIRMATION_REQUIRED", "Reshoot answers are required")
+        })?;
+        parameters["inputs"] = serde_json::to_value(legacy_gui_materials(
+            PathBuf::from(&request.reshoot_path),
+            options.projection,
+            options.image_matching_strategy,
+            options.camera_relation,
+        )?)?;
+    }
     let task = state
-        .create(
+        .create_with_engines(
             id,
             request.reshoot_path.into(),
             quality,
@@ -3849,7 +4048,8 @@ pub async fn start_gui_reshoot(
             planner_enabled,
             "gui",
             None,
-            Some(serde_json::json!({"reshootOptions":request.reshoot_options, "generationPolicy":policy, "gpuSelection":request.gpu_selection})),
+            Some(parameters),
+            paths_for_app(&app),
         )
         .await?;
     state.mark_reshoot(task.task_id, source).await?;

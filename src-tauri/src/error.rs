@@ -1,6 +1,12 @@
 use std::path::PathBuf;
 
 pub(crate) const RETRY_PREPARATION_MARKER: &str = "retry_preparation_operation=";
+pub(crate) const GEOMETRY_PREPARATION: &str = "geometry_operation=prepare_training_data";
+pub(crate) const GEOMETRY_PUBLICATION: &str = "geometry_operation=prepare_publication";
+
+pub(crate) fn geometry_operation(detail: &str) -> bool {
+    matches!(detail, GEOMETRY_PREPARATION | GEOMETRY_PUBLICATION)
+}
 
 /// Typed rejection of a new input. Existing execution failures retain their
 /// historical string IPC representation.
@@ -11,12 +17,25 @@ pub enum InputAdmissionReason {
     ColmapDisabled,
     #[error("不支持所选文件或文件夹，请选择当前入口支持的文件类型。")]
     UnsupportedInput,
+    #[error("至少需要2张有重叠的图片才能生成模型，请继续添加图片。")]
+    InsufficientImages,
+}
+
+impl InputAdmissionReason {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::InsufficientImages => "INSUFFICIENT_IMAGES",
+            Self::ColmapDisabled | Self::UnsupportedInput => "UNSUPPORTED_INPUT",
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum SplatError {
     #[error("{0}")]
     InputAdmission(InputAdmissionReason),
+    #[error("深度与法线辅助暂不可用，请关闭该选项后再生成。")]
+    GeometryUnavailable { detail: String },
     #[error("{source}\n{detail}")]
     Diagnostic {
         source: Box<SplatError>,
@@ -51,6 +70,27 @@ pub enum SplatError {
 pub type Result<T> = std::result::Result<T, SplatError>;
 
 impl SplatError {
+    pub(crate) fn is_geometry_execution(&self) -> bool {
+        matches!(self, Self::Diagnostic {source, detail} if geometry_operation(detail) || source.is_geometry_execution())
+    }
+    pub(crate) fn in_geometry_operation(self, operation: &'static str) -> Self {
+        if matches!(self, Self::Cancelled) {
+            return self;
+        }
+        let source = if let Self::GeometryUnavailable { detail } = &self {
+            let detail = detail.clone();
+            Self::Diagnostic {
+                source: Box::new(self),
+                detail,
+            }
+        } else {
+            self
+        };
+        Self::Diagnostic {
+            source: Box::new(source),
+            detail: operation.into(),
+        }
+    }
     /// Returns the original I/O error through diagnostic wrappers. Callers use
     /// this to add semantic context without losing `raw_os_error()`.
     pub(crate) fn io_error(&self) -> Option<&std::io::Error> {
@@ -112,9 +152,15 @@ impl serde::Serialize for SplatError {
         if let Self::InputAdmission(reason) = self {
             use serde::ser::SerializeStruct;
             let mut value = serializer.serialize_struct("InputAdmissionError", 3)?;
-            value.serialize_field("code", "UNSUPPORTED_INPUT")?;
+            value.serialize_field("code", reason.code())?;
             value.serialize_field("reason", reason)?;
             value.serialize_field("message", &reason.to_string())?;
+            value.end()
+        } else if let Self::GeometryUnavailable { .. } = self {
+            use serde::ser::SerializeStruct;
+            let mut value = serializer.serialize_struct("GeometryAdmissionError", 2)?;
+            value.serialize_field("code", "GEOMETRY_UNAVAILABLE")?;
+            value.serialize_field("message", &self.to_string())?;
             value.end()
         } else {
             serializer.serialize_str(&self.to_string())
@@ -143,6 +189,12 @@ mod tests {
         assert_eq!(
             serde_json::to_value(ordinary).unwrap()["reason"],
             "unsupported_input"
+        );
+        let insufficient = SplatError::InputAdmission(InputAdmissionReason::InsufficientImages);
+        assert_eq!(
+            serde_json::to_value(insufficient).unwrap(),
+            serde_json::json!({"code":"INSUFFICIENT_IMAGES","reason":"insufficient_images",
+                "message":"至少需要2张有重叠的图片才能生成模型，请继续添加图片。"})
         );
     }
 

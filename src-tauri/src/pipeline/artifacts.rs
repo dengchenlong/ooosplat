@@ -37,6 +37,56 @@ const TRAINING_DATASET: &str = "trainingDataset";
 const BRUSH_CANDIDATE: &str = "brushCandidate";
 const MATCHING_SEMANTIC_PREFIX: &str = "artifact-matches-v2:";
 
+pub(super) fn expansion_model_manifest(
+    paths: &ProjectPaths,
+    upstream: &str,
+    cancel: &CancellationToken,
+) -> Result<ArtifactManifest> {
+    capture_reconstruction_cancellable(paths, "expansion-check", upstream, None, cancel)
+}
+
+/// No-op expansion is a reuse decision, not a fresh adoption. Check the
+/// actual authoritative model against the previously recorded dependency.
+pub(super) async fn unchanged_model_for_expansion(
+    paths: &ProjectPaths,
+    state: &PipelineStateFile,
+    cancel: CancellationToken,
+) -> Result<bool> {
+    let m = &state.artifact_manifests;
+    if !state.features_complete
+        || !state.matching_complete
+        || !state.reconstruction_complete
+        || !state.retry_cache_pending.is_empty()
+        || m.version != ARTIFACT_MANIFEST_VERSION
+    {
+        return Ok(false);
+    }
+    let (Some(matching), Some(saved)) = (m.entries.get(MATCHING), m.entries.get(RECONSTRUCTION))
+    else {
+        return Ok(false);
+    };
+    if saved.upstream_identity != matching.artifact_identity
+        || matching.artifact_identity.is_empty()
+    {
+        return Ok(false);
+    }
+    matches_expansion_model(paths, saved.clone(), cancel).await
+}
+
+pub(super) async fn matches_expansion_model(
+    paths: &ProjectPaths,
+    saved: ArtifactManifest,
+    cancel: CancellationToken,
+) -> Result<bool> {
+    let paths = paths.clone();
+    tokio::task::spawn_blocking(move || {
+        let current = expansion_model_manifest(&paths, &saved.upstream_identity, &cancel)?;
+        Ok(current.artifact_identity == saved.artifact_identity && current.files == saved.files)
+    })
+    .await
+    .map_err(|e| SplatError::Process(e.to_string()))?
+}
+
 /// Called only after the shared normalizer has verified the upstream chain and
 /// the durable archive barrier has completed. An invalid *derived* dataset may
 /// be rebuilt without discarding the saved recipe or granting new retries.
@@ -1098,6 +1148,38 @@ fn verified_collection_candidate(
     cancel: &CancellationToken,
 ) -> Result<Option<PathBuf>> {
     check_cancel(cancel)?;
+    // Even a raw geometry candidate is downstream of this durable old barrier.
+    if super::legacy_focal_cache::pending_archive(state) {
+        return Ok(None);
+    }
+    if let Some(raw) = state
+        .brush_training
+        .geometry
+        .as_ref()
+        .and_then(|g| g.raw.as_ref())
+    {
+        if !state.brush_complete
+            || !state.retry_cache_pending.is_empty()
+            || state.database_recovery_pending.is_some()
+            || raw.recipe_identity != candidate_recipe_identity(state)?
+        {
+            return Err(SplatError::Process(
+                "Saved geometry raw candidate identity changed".into(),
+            ));
+        }
+        let path =
+            crate::pipeline::geometry_supervision::owned(&paths.project, &raw.relative_path)?;
+        let info = inspect_gaussian_ply(&path)?;
+        if info.splat_count != raw.output.splat_count
+            || info.file_size != raw.output.file_size
+            || crate::video::panorama::fingerprint_cancellable(&path, cancel)? != raw.sha256
+        {
+            return Err(SplatError::Process(
+                "Frozen geometry raw candidate is invalid".into(),
+            ));
+        }
+        return Ok(Some(path));
+    }
     let Some(checkpoint) = state.inputs.as_ref() else {
         return Ok(None);
     };
@@ -1107,7 +1189,6 @@ fn verified_collection_candidate(
         || !state.brush_complete
         || !state.retry_cache_pending.is_empty()
         || state.database_recovery_pending.is_some()
-        || checkpoint.temporary_png_focal_pending_records.is_some()
         || state.brush_training.dataset_identity.is_none()
     {
         return Ok(None);
@@ -2158,7 +2239,7 @@ fn optional_directory(path: &Path) -> Result<bool> {
     }
 }
 
-fn candidate_recipe_identity(state: &PipelineStateFile) -> Result<String> {
+pub(super) fn candidate_recipe_identity(state: &PipelineStateFile) -> Result<String> {
     let initialization = state.reshoot.as_ref().and_then(|reshoot| {
         reshoot.recipe.as_ref().map(|recipe| {
             (
@@ -2218,7 +2299,23 @@ fn candidate_recipe_identity(state: &PipelineStateFile) -> Result<String> {
     // None is byte-for-byte compatible with every historical candidate. New
     // camera policies must be bound even for the legacy single-path executor.
     let identity = bind_camera_policy_identity(&identity, state.camera_grouping_policy_version)?;
-    bind_ordinary_preparation_identity(&identity, state.ordinary_image_preparation_version)
+    let identity =
+        bind_ordinary_preparation_identity(&identity, state.ordinary_image_preparation_version)?;
+    if let Some(geometry) = state.brush_training.geometry.as_ref() {
+        return Ok(format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&(
+                "geometry-candidate-v1",
+                identity,
+                &geometry.effective,
+                &geometry.resource_sha256,
+                &geometry.brush_sha256,
+                geometry.device,
+                &geometry.prepared,
+            ))?)
+        ));
+    }
+    Ok(identity)
 }
 
 /// Legacy replay uses its already prepared pixels rather than the modern
@@ -2274,6 +2371,7 @@ pub async fn recover_saved_legacy_candidate(
         || state.brush_training.legacy_dataset_identity.is_none()
         || !state.retry_cache_pending.is_empty()
         || state.database_recovery_pending.is_some()
+        || super::legacy_focal_cache::pending_archive(state)
     {
         return Ok(None);
     }
@@ -2769,9 +2867,9 @@ fn exact_manifest_match(saved: &ArtifactManifest, current: &ArtifactManifest) ->
 
 /// Reinstalling a verified immutable reshoot base changes file timestamps, not
 /// the prepared images or their pixel mapping. Rebind only those strong-hash
-/// base entries after the temporary focal policy archives downstream caches.
+/// base entries after recovery archives downstream caches.
 /// Never establish a fresh weak baseline for other prepared assets here.
-pub(crate) fn rebind_restored_focal_base(
+pub(crate) fn rebind_restored_database_base(
     paths: &ProjectPaths,
     state: &mut PipelineStateFile,
     cancel: &CancellationToken,
@@ -5251,7 +5349,7 @@ mod tests {
             .set_modified(time + std::time::Duration::from_secs(2))
             .unwrap();
         let previous = fixture.state.artifact_manifests.entries[PREPARED].clone();
-        rebind_restored_focal_base(
+        rebind_restored_database_base(
             &fixture.paths,
             &mut fixture.state,
             &CancellationToken::new(),
@@ -5270,7 +5368,7 @@ mod tests {
             .unwrap()
             .set_modified(time + std::time::Duration::from_secs(2))
             .unwrap();
-        assert!(rebind_restored_focal_base(
+        assert!(rebind_restored_database_base(
             &fixture.paths,
             &mut fixture.state,
             &CancellationToken::new()

@@ -9,10 +9,22 @@ homepage = "https://github.com/ooolabdev/ooosplat"
 edition = "2021"
 default-run = "ooo-splat"
 
+[workspace]
+members = ["inference-worker"]
+default-members = ["."]
+resolver = "2"
+
 [features]
-default = []
+default = ["sfm-ba-130-default", "sfm-retrieval-cache", "sfm-match-delta"]
 local-colmap = []
 e2e = []
+# New tasks use v5. v2/v3 pilots and the scoped v4 switch remain available for offline replays.
+sfm-ba-130-default = []
+sfm-ba-scoped = []
+sfm-ba-120 = []
+sfm-ba-130 = []
+sfm-retrieval-cache = []
+sfm-match-delta = []
 
 [lib]
 name = "ooo_splat"
@@ -40,6 +52,7 @@ required-features = ["e2e"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+ooo-splat-inference = { path = "inference-worker", default-features = false, features = ["geometry-core"] }
 rmcp = { version = "=3.5.1", default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
 axum = { version = "=0.8.9", features = ["json"] }
 schemars = "1"

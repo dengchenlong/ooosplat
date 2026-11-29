@@ -104,6 +104,8 @@ pub struct TaskRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_brush_execution: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_observations: Option<Box<crate::pipeline::run_observation::RunObservations>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_hardware: Option<crate::engines::gpu_selection::ResolvedHardwarePlan>,
 }
 
@@ -289,8 +291,11 @@ impl std::fmt::Display for ServiceError {
 impl std::error::Error for ServiceError {}
 impl From<crate::error::SplatError> for ServiceError {
     fn from(e: crate::error::SplatError) -> Self {
+        if matches!(&e, crate::error::SplatError::GeometryUnavailable { .. }) {
+            return Self::new("GEOMETRY_UNAVAILABLE", e.to_string());
+        }
         if let crate::error::SplatError::InputAdmission(reason) = &e {
-            let mut error = Self::new("UNSUPPORTED_INPUT", e.to_string());
+            let mut error = Self::new(reason.code(), e.to_string());
             error.reason = Some(*reason);
             return error;
         }
@@ -317,6 +322,13 @@ impl From<serde_json::Error> for ServiceError {
 pub type Result<T> = std::result::Result<T, ServiceError>;
 
 pub(crate) fn generation_parameters(parameters: Option<Value>) -> Result<Value> {
+    normalize_generation_parameters(parameters, true)
+}
+
+fn normalize_generation_parameters(
+    parameters: Option<Value>,
+    new_geometry_default: bool,
+) -> Result<Value> {
     let mut parameters = parameters.unwrap_or_else(|| serde_json::json!({}));
     if !parameters.is_object() {
         return Err(ServiceError::new(
@@ -340,10 +352,13 @@ pub(crate) fn generation_parameters(parameters: Option<Value>) -> Result<Value> 
     policy.validate()?;
     // This function admits new tasks. Every continuation retains its saved
     // policy and must not be silently migrated to today's defaults.
-    let policy = crate::pipeline::generation_policy::GenerationPolicy {
+    let mut policy = crate::pipeline::generation_policy::GenerationPolicy {
         version: crate::pipeline::generation_policy::VERSION,
         ..policy
     };
+    if new_geometry_default {
+        policy = policy.for_new_task();
+    }
     parameters["generationPolicy"] = serde_json::to_value(policy)?;
     if parameters.get("reshootOptions").is_some_and(Value::is_null) {
         parameters.as_object_mut().unwrap().remove("reshootOptions");
@@ -975,6 +990,33 @@ impl TaskService {
         key: Option<String>,
         parameters: Option<Value>,
     ) -> Result<TaskRecord> {
+        self.create_with_engines(
+            id,
+            input,
+            quality,
+            projects_root,
+            planner_enabled,
+            source,
+            key,
+            parameters,
+            crate::pipeline::runner::default_engine_paths(None),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_with_engines(
+        &self,
+        id: Option<Uuid>,
+        input: PathBuf,
+        quality: Quality,
+        projects_root: PathBuf,
+        planner_enabled: bool,
+        source: &str,
+        key: Option<String>,
+        parameters: Option<Value>,
+        engines: EnginePaths,
+    ) -> Result<TaskRecord> {
         let service = self.clone();
         let source = source.to_owned();
         tokio::spawn(async move {
@@ -988,6 +1030,7 @@ impl TaskService {
                     &source,
                     key,
                     parameters,
+                    engines,
                 )
                 .await
         })
@@ -1006,8 +1049,19 @@ impl TaskService {
         source: &str,
         key: Option<String>,
         parameters: Option<Value>,
+        engines: EnginePaths,
     ) -> Result<TaskRecord> {
-        let mut parameters = generation_parameters(parameters)?;
+        let geometry_explicit = parameters
+            .as_ref()
+            .and_then(|p| p.pointer("/generationPolicy/geometryAssistanceEnabled"))
+            .is_some_and(Value::is_boolean);
+        // Deprecated single-path IPC callers without a choice still use the
+        // historical runner. All current material requests freeze the mode.
+        let new_geometry_default = geometry_explicit
+            || parameters
+                .as_ref()
+                .is_some_and(|p| p.get("inputs").is_some());
+        let mut parameters = normalize_generation_parameters(parameters, new_geometry_default)?;
         if let Some(value) = parameters.get_mut("inputs") {
             let inputs =
                 serde_json::from_value::<crate::pipeline::inputs::GenerationInputs>(value.clone())?
@@ -1037,7 +1091,20 @@ impl TaskService {
                 .find(|t| t.client_request_id.as_ref() == Some(key))
                 .cloned()
             {
-                return if camera_grouping_request_intent(&old.request_parameters) == parameters {
+                let saved = camera_grouping_request_intent(&old.request_parameters);
+                return if saved == parameters
+                    || saved
+                        .as_ref()
+                        .zip(parameters.as_ref())
+                        .is_some_and(|(saved, current)| {
+                            crate::pipeline::generation_policy::matches_creation_intent(
+                                saved,
+                                current,
+                                "generationPolicy",
+                                geometry_explicit,
+                            )
+                        })
+                {
                     Ok(old)
                 } else {
                     Err(ServiceError::new(
@@ -1086,24 +1153,35 @@ impl TaskService {
             .map(serde_json::from_value)
             .transpose()?
             .unwrap_or_default();
+        // Count admission must know the actual task role, not a small-image
+        // consent flag. Keep the existing atomic reshoot identity admission.
+        let source_project_id = parameters
+            .as_ref()
+            .filter(|p| p.get("reshootOptions").is_some())
+            .and_then(|p| p.get("source_project_id"))
+            .filter(|v| !v.is_null())
+            .cloned()
+            .map(serde_json::from_value::<Uuid>)
+            .transpose()?;
         if let Some(inputs) = &inputs {
             crate::pipeline::inputs::validate_camera_grouping_inputs(
                 inputs,
                 quality,
                 policy,
                 camera_policy,
+                source_project_id.is_some(),
             )
             .await?;
-        } else if input.is_dir() {
+        } else if input.is_dir() || crate::video::image_sequence::is_image_file(&input) {
             // Legacy single-directory new requests still enter the current
             // shared-source policy. This only inspects cached image headers,
             // not video metadata or generation engines.
             let inputs = crate::pipeline::inputs::GenerationInputs::Materials {
                 items: vec![crate::pipeline::inputs::MaterialInput {
                     id: "input".into(),
-                    source: crate::pipeline::inputs::InputSource::ImageFolder {
-                        path: input.clone(),
-                    },
+                    source: crate::pipeline::inputs::InputSource::from_supported_path(
+                        input.clone(),
+                    ),
                     identity: None,
                     projection: Default::default(),
                     image_matching_strategy: Default::default(),
@@ -1118,6 +1196,7 @@ impl TaskService {
                 quality,
                 policy,
                 camera_policy,
+                source_project_id.is_some(),
             )
             .await?;
         }
@@ -1143,15 +1222,19 @@ impl TaskService {
                 "项目根目录必须为绝对路径",
             ));
         }
-        // Admit a supplemental task atomically with its frozen source identity.
-        // A concurrent repeated MCP request must never observe it as generation.
-        let source_project_id = parameters
-            .as_ref()
-            .filter(|p| p.get("reshootOptions").is_some())
-            .and_then(|p| p.get("source_project_id"))
-            .cloned()
-            .map(serde_json::from_value::<Uuid>)
-            .transpose()?;
+        if inputs.is_none() && policy.geometry_assistance_enabled == Some(true) {
+            return Err(ServiceError::new(
+                "INVALID_ARGUMENT",
+                "Geometry assistance requires a material work order",
+            ));
+        }
+        let configuration = (*crate::presets::pipeline_optimization_config()).clone();
+        crate::pipeline::geometry_supervision::require_admission(
+            Some(policy),
+            configuration.geometry,
+            &engines.brush,
+        )
+        .await?;
         let now = Utc::now();
         let task = TaskRecord {
             ordinary_image_preparation_version:
@@ -1185,7 +1268,7 @@ impl TaskService {
             source_project_id,
             planner_enabled,
             projects_root,
-            configuration: (*crate::presets::pipeline_optimization_config()).clone(),
+            configuration,
             generation_policy: parameters
                 .as_ref()
                 .and_then(|p| p.get("generationPolicy"))
@@ -1406,6 +1489,7 @@ impl TaskService {
                     error: None,
                     brush_executions: Vec::new(),
                     current_brush_execution: None,
+                    run_observations: None,
                     resolved_hardware: checkpoint.resolved_hardware.clone(),
                 }],
                 client_request_id: None,
@@ -1455,7 +1539,7 @@ impl TaskService {
         error: crate::commands::PipelineCommandError,
         paths: &[PathBuf],
     ) -> crate::commands::PipelineCommandError {
-        self.capture_failure_with_executions(error, paths, &[], None, None)
+        self.capture_failure_with_executions(error, paths, &[], None, None, None)
             .await
     }
 
@@ -1466,6 +1550,7 @@ impl TaskService {
         executions: &[crate::pipeline::brush_execution::BrushExecutionSnapshot],
         current: Option<usize>,
         log: Option<crate::diagnostics::logs::FrozenLog>,
+        observations: Option<&crate::pipeline::run_observation::RunObservations>,
     ) -> crate::commands::PipelineCommandError {
         if error.code != "cancelled" {
             let project = error
@@ -1485,6 +1570,7 @@ impl TaskService {
                         current,
                         log,
                         error.terminal_save_context.as_deref(),
+                        observations,
                     )
                     .await,
             ));
@@ -1807,6 +1893,12 @@ impl TaskService {
             continuation_state = Some(saved);
         }
         if !continuing || task.project_id.is_none() {
+            crate::pipeline::geometry_supervision::require_admission(
+                task.generation_policy,
+                task.configuration.geometry,
+                &engines.brush,
+            )
+            .await?;
             if task
                 .request_parameters
                 .as_ref()
@@ -1838,6 +1930,7 @@ impl TaskService {
                     task.quality,
                     policy,
                     task.camera_grouping_policy_version,
+                    task.source_project_id.is_some(),
                 )
                 .await?;
             }
@@ -1884,7 +1977,10 @@ impl TaskService {
         if !continuing && task.generation_policy.is_none() {
             task.planner_enabled = true;
             task.configuration = (*crate::presets::pipeline_optimization_config()).clone();
-            task.request_parameters = Some(generation_parameters(task.request_parameters.take())?);
+            task.request_parameters = Some(normalize_generation_parameters(
+                task.request_parameters.take(),
+                false,
+            )?);
         }
         let run_id = Uuid::new_v4();
         if let Some(parent) = self.run_lock_path.parent() {
@@ -2145,6 +2241,12 @@ impl TaskService {
                 error: None,
                 brush_executions: Vec::new(),
                 current_brush_execution: None,
+                run_observations: policy.and_then(|p| p.geometry_assistance_enabled).map(|v| {
+                    Box::new(crate::pipeline::run_observation::RunObservations {
+                        geometry_requested: Some(v),
+                        ..Default::default()
+                    })
+                }),
                 resolved_hardware: None,
             });
             t.clone()
@@ -2457,6 +2559,14 @@ impl TaskService {
                 return;
             }
             match update {
+                RunnerUpdate::Observation(fact) => {
+                    if let Some(current) = t.runs.last_mut().filter(|r| r.run_id == run) {
+                        current
+                            .run_observations
+                            .get_or_insert_with(Default::default)
+                            .apply(fact);
+                    }
+                }
                 RunnerUpdate::BrushPreparation => {
                     if let Some(execution) = t.runs.last_mut() {
                         execution.current_brush_execution = None;
@@ -2533,7 +2643,7 @@ impl TaskService {
         let _gate = self.gate.lock().await;
         let context = runner.failure_context();
         let resolved_hardware = runner.resolved_hardware();
-        let (executions, current_execution) = {
+        let (executions, current_execution, observations) = {
             let mut registry = self.records();
             let Some(task) = registry
                 .tasks
@@ -2550,7 +2660,11 @@ impl TaskService {
                     for execution in &mut v.brush_executions {
                         execution.finish(None);
                     }
-                    (v.brush_executions.clone(), v.current_brush_execution)
+                    (
+                        v.brush_executions.clone(),
+                        v.current_brush_execution,
+                        v.run_observations.clone(),
+                    )
                 })
                 .unwrap_or_default()
         };
@@ -2577,8 +2691,9 @@ impl TaskService {
                         error,
                         &[input],
                         &executions,
-                        current_execution,
+                        current_execution.filter(|_| !e.is_geometry_execution()),
                         log,
+                        observations.as_deref(),
                     )
                     .await
                 })
