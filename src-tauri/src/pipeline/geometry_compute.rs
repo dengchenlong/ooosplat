@@ -28,6 +28,7 @@ use std::{
 #[derive(Clone, Default)]
 pub(crate) struct Context {
     pub(super) policy: Option<inference::geometry_schedule::Policy>,
+    pub(super) resource_manifest: Option<PathBuf>,
     adapter: Option<AdapterBinding>,
     memory_mb: Option<u64>,
 }
@@ -54,8 +55,12 @@ impl Context {
         hardware: Option<ResolvedHardwarePlan>,
         root: &Path,
     ) -> Self {
+        let resource_manifest = supervision::local_manifest(&engines.brush);
         let Some(plan) = hardware else {
-            return Self::default();
+            return Self {
+                resource_manifest,
+                ..Self::default()
+            };
         };
         let mut adapter = gpu_selection::geometry_adapter(engines, &plan).await;
         // Publish-only continuation deliberately skips Brush/COLMAP probing.
@@ -94,6 +99,7 @@ impl Context {
         }
         Self {
             policy: None,
+            resource_manifest,
             adapter,
             memory_mb: if plan.selection_confidence == gpu_selection::SelectionConfidence::Ordered {
                 None
@@ -291,27 +297,26 @@ async fn try_gpu(
         use_cpu("backend_not_validated");
         return Ok(None);
     }
-    let Some(manifest) = supervision::local_manifest() else {
+    let Some(manifest) = context.resource_manifest.clone() else {
         use_cpu("worker_unavailable");
         return Ok(None);
     };
     let manifest_copy = manifest.clone();
     let policy = context.policy;
+    let erp = cal.values().any(|c| c.erp_parent.is_some());
     let resource = supervision::blocking(move || {
-        let resources = match inference::Resources::read(&manifest_copy) {
+        let resources = match supervision::read_resource_manifest(&manifest_copy) {
             Ok(r) => r,
             Err(e) if unavailable_resource(&*e) => return Ok(None),
             Err(e) => return Err(error(e)),
         };
-        if resources.geometry_compute_protocol != Some(job::STREAMING_CAPABILITY)
-            && !(policy.is_none() && resources.geometry_compute_protocol == Some(job::VERSION))
-        {
+        if !job::supports_views(resources.geometry_compute_protocol, policy.is_some(), erp) {
             return Ok(None);
         }
         let root = manifest_copy
             .parent()
             .ok_or_else(|| geometry::invalid("Missing geometry compute resources"))?;
-        let worker = match inference::verified_asset(root, &resources.worker) {
+        let worker = match resources.verify_asset(root, &resources.worker) {
             Ok(p) => p,
             Err(e) if unavailable_resource(&*e) => return Ok(None),
             Err(e) => return Err(error(e)),
@@ -328,12 +333,7 @@ async fn try_gpu(
         use_cpu("insufficient_buffer_budget");
         return Ok(None);
     }
-    if cal
-        .values()
-        .filter(|c| c.confidence >= core::RELIABLE_CONFIDENCE)
-        .count()
-        < 2
-    {
+    if !core::multiple_reliable_sources(cal.values()) {
         use_cpu("insufficient_reliable_views");
         return Ok(None);
     }
@@ -839,9 +839,20 @@ mod tests {
         let model =
             crate::reconstruction::direct_input::read_model(&dataset.join("sparse/0")).unwrap();
         let views = geometry::views(&model).unwrap();
-        let cal: BTreeMap<String, Calibration> =
+        let replay_erp = std::env::var_os("OOOSPLAT_GEOMETRY_BENCHMARK_ERP_VOTES_ONLY").is_some();
+        let cal: BTreeMap<String, Calibration> = if replay_erp {
+            let token = tokio_util::sync::CancellationToken::new();
+            let source = geometry::erp::Source {
+                model: source.join("work/colmap/authoritative"),
+                manifest: source
+                    .join("work/geometry-training-preparation/panorama-training/manifest.json"),
+            };
+            let anchors = source.load(&model, &token).unwrap();
+            geometry::calibrate(&model, &views, &dataset, Some(&anchors), &token).unwrap()
+        } else {
             serde_json::from_slice(&std::fs::read(dataset.join("depth-calibration.json")).unwrap())
-                .unwrap();
+                .unwrap()
+        };
         std::fs::create_dir(&root).unwrap();
         let root = root.canonicalize().unwrap();
         std::fs::create_dir_all(root.join("dataset/depths")).unwrap();
@@ -909,6 +920,9 @@ mod tests {
                 Operation::FreeSpace,
             ),
         ] {
+            if replay_erp && !matches!(operation, Operation::Votes { .. }) {
+                continue;
+            }
             let views = make_views(max);
             for n in [start, start + 1] {
                 let request = job::Request {

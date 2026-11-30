@@ -268,6 +268,7 @@ impl PipelineRunner {
         state: &mut PipelineStateFile,
         base: &super::input_dataset::Dataset,
         derived: &super::input_dataset::Dataset,
+        authority: &Path,
         max_resolution: u32,
         verify_saved_budget: bool,
     ) -> Result<()> {
@@ -288,6 +289,12 @@ impl PipelineRunner {
             &paths.project,
         )
         .await;
+        checkpoint
+            .relocate_manifest(
+                compute.resource_manifest.as_deref(),
+                &self.process_manager.child_token(),
+            )
+            .await?;
         compute.policy = state.generation_policy.and_then(|p| p.geometry_view_policy);
         self.events.training_substage("trainingPreparation");
         let prepared = loop {
@@ -296,6 +303,14 @@ impl PipelineRunner {
                 &paths.project,
                 &derived.path,
                 base_identity.clone(),
+                (derived.has_erp && checkpoint.effective.needs_calibration()).then(|| {
+                    geometry::erp::Source {
+                        model: authority.to_owned(),
+                        manifest: paths
+                            .work
+                            .join("geometry-training-preparation/panorama-training/manifest.json"),
+                    }
+                }),
                 max_resolution,
                 &paths.logs,
                 &self.process_manager,
@@ -316,6 +331,7 @@ impl PipelineRunner {
                     }
                     geometry::cancelled(&self.process_manager.child_token())?;
                     checkpoint.device = ooo_splat_inference::Device::Cpu;
+                    checkpoint.expected_adapter = None;
                     checkpoint.prepared = None;
                     checkpoint.reason = Some(format!("webgpu_{reason}"));
                     state.brush_training.geometry = Some(checkpoint.clone());
@@ -861,6 +877,7 @@ mod real_smoke {
                 &root,
                 &dataset,
                 "reference-training-views".into(),
+                None,
                 preset.preset.max_resolution,
                 &logs,
                 &process,

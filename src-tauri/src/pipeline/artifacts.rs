@@ -1945,6 +1945,9 @@ fn capture_prepared_cancellable(
         if source.names.is_empty() {
             return Err(untrusted_artifact());
         }
+        if !super::feature_input::saved_masks_match(&paths.masks, source, cancel)? {
+            return Err(untrusted_artifact());
+        }
         for name in &source.names {
             check_cancel(cancel)?;
             if !names.insert(name.clone()) {
@@ -2302,18 +2305,23 @@ pub(super) fn candidate_recipe_identity(state: &PipelineStateFile) -> Result<Str
     let identity =
         bind_ordinary_preparation_identity(&identity, state.ordinary_image_preparation_version)?;
     if let Some(geometry) = state.brush_training.geometry.as_ref() {
-        return Ok(format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(&(
-                "geometry-candidate-v1",
-                identity,
-                &geometry.effective,
-                &geometry.resource_sha256,
-                &geometry.brush_sha256,
-                geometry.device,
-                &geometry.prepared,
-            ))?)
-        ));
+        let recipe = (
+            "geometry-candidate-v1",
+            identity,
+            &geometry.effective,
+            &geometry.resource_sha256,
+            &geometry.brush_sha256,
+            geometry.device,
+            &geometry.prepared,
+        );
+        // An installed pack has no machine-specific binding in its
+        // manifest, so bind the independently qualified GPU here. Old
+        // candidates retain their exact historical identity.
+        let bytes = match &geometry.expected_adapter {
+            Some(name) => serde_json::to_vec(&(recipe, name))?,
+            None => serde_json::to_vec(&recipe)?,
+        };
+        return Ok(format!("{:x}", Sha256::digest(bytes)));
     }
     Ok(identity)
 }
@@ -3052,6 +3060,23 @@ fn source_identity(
         &identity,
         checkpoint.ordinary_image_preparation_version,
     )?;
+    let mask_groups = checkpoint
+        .sources
+        .iter()
+        .filter_map(|s| s.feature_mask_names.as_ref().map(|g| (&s.id, g)))
+        .collect::<Vec<_>>();
+    let identity = if mask_groups.is_empty() {
+        identity
+    } else {
+        format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&(
+                "feature-mask-groups-v2",
+                identity,
+                mask_groups
+            ))?)
+        )
+    };
     let versions = checkpoint
         .sources
         .iter()
@@ -3100,7 +3125,7 @@ fn validate_collection_camera_policy(
         )
         .flatten()
     {
-        if version != super::inputs::ORDINARY_IMAGE_PREPARATION_VERSION {
+        if !super::inputs::supported_photo_preparation(version) {
             return Err(SplatError::Process(
                 "Unsupported saved ordinary image preparation version".into(),
             ));
@@ -3144,8 +3169,13 @@ fn bind_camera_policy_identity(identity: &str, version: Option<u32>) -> Result<S
 fn bind_ordinary_preparation_identity(identity: &str, version: Option<u32>) -> Result<String> {
     match version {
         None => Ok(identity.into()),
-        Some(version) if version == super::inputs::ORDINARY_IMAGE_PREPARATION_VERSION => {
-            let bytes = serde_json::to_vec(&("ordinary-image-preparation-v1", identity, version))?;
+        Some(version) if super::inputs::supported_photo_preparation(version) => {
+            let tag = if version == 1 {
+                "ordinary-image-preparation-v1"
+            } else {
+                "ordinary-image-preparation-v2"
+            };
+            let bytes = serde_json::to_vec(&(tag, identity, version))?;
             Ok(format!("{:x}", Sha256::digest(bytes)))
         }
         Some(_) => Err(SplatError::Process(
@@ -3274,9 +3304,12 @@ mod tests {
 
     #[tokio::test]
     async fn contradictory_ordinary_preparation_policies_preserve_saved_results() {
-        for (state_version, checkpoint_version) in
-            [(None, Some(1)), (Some(1), None), (Some(2), Some(2))]
-        {
+        for (state_version, checkpoint_version) in [
+            (None, Some(1)),
+            (Some(1), None),
+            (Some(1), Some(2)),
+            (Some(99), Some(99)),
+        ] {
             let mut fixture = fixture(false);
             fixture.state.ordinary_image_preparation_version = state_version;
             fixture
@@ -3655,6 +3688,7 @@ mod tests {
         checkpoint.prepared = true;
         checkpoint.reference_image = Some("normal.png".into());
         checkpoint.sources.push(SourceCheckpoint {
+            feature_mask_names: None,
             id: "source".into(),
             identity: "identity".into(),
             ordinary_image_preparation_version: None,
