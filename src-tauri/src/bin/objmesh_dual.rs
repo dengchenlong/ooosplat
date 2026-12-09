@@ -266,8 +266,8 @@ mod tests {
 
     #[test]
     fn alpha_mode_combines_with_invert_masks() {
-        let options = parse_args(&["--invert-masks", "--alpha-mode", "transparent"])
-            .expect("flags combine");
+        let options =
+            parse_args(&["--invert-masks", "--alpha-mode", "transparent"]).expect("flags combine");
         assert!(options.invert_masks);
         assert_eq!(options.alpha_mode, Some("transparent"));
     }
