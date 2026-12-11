@@ -148,7 +148,7 @@ pub fn classify(stage: Option<PipelineStage>, error: &SplatError) -> FailureClas
             | PipelineStage::ExtractingFeatures
             | PipelineStage::Matching,
         ) => PipelineEngine::Colmap,
-        Some(PipelineStage::TrainingSplats) => PipelineEngine::Brush,
+        Some(PipelineStage::TrainingSplats | PipelineStage::DualTrain) => PipelineEngine::Brush,
         Some(PipelineStage::ProbingVideo | PipelineStage::ExtractingFrames) => {
             PipelineEngine::Ffmpeg
         }

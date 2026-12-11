@@ -192,7 +192,8 @@ impl PlannerStageDurationMetrics {
             PipelineStage::Segment => {}
             PipelineStage::TrainingSplats => Self::add(&mut self.training_splats_ms, duration_ms),
             PipelineStage::Exporting => Self::add(&mut self.exporting_ms, duration_ms),
-            PipelineStage::Created
+            PipelineStage::DualTrain
+            | PipelineStage::Created
             | PipelineStage::PlanningFrames
             | PipelineStage::Completed
             | PipelineStage::Failed

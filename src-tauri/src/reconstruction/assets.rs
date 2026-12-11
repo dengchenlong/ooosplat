@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use crate::{
     error::{Result, SplatError},
-    reconstruction::ply::inspect_gaussian_ply,
+    reconstruction::ply::{inspect_gaussian_ply, PlyInfo},
 };
 
 /// Directory holding every published asset, relative to the project root.
@@ -352,6 +352,62 @@ pub fn upsert_asset_entry(
     generated_at_ms: i64,
 ) -> Result<AssetsManifest> {
     upsert_asset_entries(assets_dir, source, vec![entry], generated_at_ms)
+}
+
+/// Publishes a freshly trained PLY (route A, issue #19) as
+/// `assets/object-01.ply` or `assets/background.ply` and records it in
+/// `assets/manifest.json`.
+///
+/// The trained file is **copied**, not moved: a resumed run may publish the
+/// same side again, and the caller's checkpoint still points at the training
+/// output. Validation and hashing happen on a temporary inside `assets/`, so a
+/// failed inspect leaves neither a published file nor a manifest entry behind.
+/// `final.ply` is only read: it supplies the manifest's `source` block.
+pub fn publish_trained_ply(
+    project_root: &Path,
+    kind: AssetKind,
+    index: usize,
+    trained: &Path,
+) -> Result<(PathBuf, PlyInfo)> {
+    let assets = project_root.join(ASSETS_DIR);
+    std::fs::create_dir_all(&assets)?;
+    let file_name = match kind {
+        AssetKind::Object => object_ply_name(FIRST_OBJECT_INDEX),
+        AssetKind::Background => BACKGROUND_PLY_NAME.to_string(),
+    };
+    let destination = assets.join(&file_name);
+    let temporary = assets.join(format!(".{}-{}.ply.tmp", kind.as_str(), Uuid::new_v4()));
+    if let Err(error) = std::fs::copy(trained, &temporary) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error.into());
+    }
+    let info = match inspect_gaussian_ply(&temporary) {
+        Ok(info) => info,
+        Err(error) => {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(SplatError::Process(format!(
+                "训练产物不是有效的 Gaussian PLY：{}：{error}",
+                trained.display()
+            )));
+        }
+    };
+    let sha256 = sha256_file(&temporary)?;
+    let entry = AssetEntry::new(
+        kind,
+        index,
+        AssetFormat::Ply,
+        file_name,
+        info.file_size,
+        sha256,
+    )
+    .with_splat_count(info.splat_count);
+    let source = source_from_final_ply(project_root)?;
+    if let Err(error) = publish_file(&temporary, &destination) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    upsert_asset_entry(&assets, source, entry, now_ms())?;
+    Ok((destination, info))
 }
 
 /// Upserts `entries` by `(kind, index, format)` and rewrites `source`.
@@ -683,5 +739,83 @@ mod tests {
         .with_splat_count(info.splat_count);
         assert_eq!(entry.file_size, 4_096);
         assert_eq!(entry.splat_count, Some(1_024));
+    }
+
+    fn gaussian_ply(splats: usize) -> Vec<u8> {
+        let header = format!(
+            "ply\nformat binary_little_endian 1.0\nelement vertex {splats}\n\
+             property float x\nproperty float y\nproperty float z\n\
+             property float f_dc_0\nproperty float opacity\n\
+             property float scale_0\nproperty float rot_0\nend_header\n"
+        );
+        let mut bytes = header.into_bytes();
+        bytes.extend(std::iter::repeat(0_u8).take(splats * 7 * 4));
+        bytes
+    }
+
+    #[test]
+    fn publish_trained_ply_upserts_each_side_and_never_touches_final_ply() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let final_bytes = gaussian_ply(3);
+        std::fs::write(root.join(FINAL_PLY_NAME), &final_bytes).unwrap();
+        let trained_object = dir.path().join("object-train.ply");
+        let trained_background = dir.path().join("background-train.ply");
+        std::fs::write(&trained_object, gaussian_ply(4)).unwrap();
+        std::fs::write(&trained_background, gaussian_ply(5)).unwrap();
+
+        let (object_path, object_info) =
+            publish_trained_ply(root, AssetKind::Object, FIRST_OBJECT_INDEX, &trained_object)
+                .unwrap();
+        let (background_path, background_info) = publish_trained_ply(
+            root,
+            AssetKind::Background,
+            BACKGROUND_INDEX,
+            &trained_background,
+        )
+        .unwrap();
+
+        assert_eq!(object_path, root.join("assets").join("object-01.ply"));
+        assert_eq!(
+            background_path,
+            root.join("assets").join(BACKGROUND_PLY_NAME)
+        );
+        assert_eq!(object_info.splat_count, 4);
+        assert_eq!(background_info.splat_count, 5);
+        // The training output is copied, not moved.
+        assert!(trained_object.is_file());
+        // final.ply stays byte-identical and supplies the manifest's source.
+        assert_eq!(
+            std::fs::read(root.join(FINAL_PLY_NAME)).unwrap(),
+            final_bytes
+        );
+        let manifest = read_manifest(&root.join("assets")).unwrap().unwrap();
+        assert_eq!(manifest.source.splat_count, 3);
+        assert_eq!(manifest.source.final_ply_sha256, sha256_bytes(&final_bytes));
+        // Both entries are keyed by (kind, index, format) and point at the
+        // published file names.
+        assert_eq!(manifest.assets.len(), 2);
+        assert_eq!(manifest.assets[0].kind, AssetKind::Background);
+        assert_eq!(manifest.assets[0].file, BACKGROUND_PLY_NAME);
+        assert_eq!(manifest.assets[1].kind, AssetKind::Object);
+        assert_eq!(manifest.assets[1].file, "object-01.ply");
+
+        // Re-publishing the same side upserts instead of duplicating.
+        publish_trained_ply(root, AssetKind::Object, FIRST_OBJECT_INDEX, &trained_object).unwrap();
+        let manifest = read_manifest(&root.join("assets")).unwrap().unwrap();
+        assert_eq!(manifest.assets.len(), 2);
+    }
+
+    #[test]
+    fn publish_trained_ply_rejects_a_non_gaussian_input_without_publishing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(FINAL_PLY_NAME), gaussian_ply(1)).unwrap();
+        let bogus = dir.path().join("bogus.ply");
+        std::fs::write(&bogus, b"not a ply").unwrap();
+        assert!(
+            publish_trained_ply(dir.path(), AssetKind::Object, FIRST_OBJECT_INDEX, &bogus).is_err()
+        );
+        assert!(!dir.path().join("assets").join("object-01.ply").exists());
+        assert!(read_manifest(&dir.path().join("assets")).unwrap().is_none());
     }
 }

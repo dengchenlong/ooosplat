@@ -310,6 +310,7 @@ fn pipeline_stage_from_telemetry(stage: TelemetryStage) -> Option<PipelineStage>
         TelemetryStage::Segment => Some(PipelineStage::Segment),
         TelemetryStage::TrainingSplats => Some(PipelineStage::TrainingSplats),
         TelemetryStage::Exporting => Some(PipelineStage::Exporting),
+        TelemetryStage::DualTrain => Some(PipelineStage::DualTrain),
         TelemetryStage::Unknown => None,
     }
 }
@@ -384,6 +385,7 @@ fn safe_error_code(error: &SplatError, stage: Option<TelemetryStage>) -> Telemet
                 }
                 Some(TelemetryStage::Segment) => TelemetryErrorCode::Unknown,
                 Some(TelemetryStage::TrainingSplats) => TelemetryErrorCode::BrushFailed,
+                Some(TelemetryStage::DualTrain) => TelemetryErrorCode::BrushFailed,
                 Some(TelemetryStage::Exporting | TelemetryStage::Unknown) | None => {
                     TelemetryErrorCode::Unknown
                 }

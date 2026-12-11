@@ -31,6 +31,7 @@ use crate::{
     },
     error::{Result, SplatError},
     pipeline::{
+        brush_dual::SidePolarity,
         effectiveness::{
             PlannerBridgeMetrics, PlannerBridgeStatus, PlannerEffectivenessTracker,
             PlannerFinalResultMetrics, PlannerFramePlanMetrics, PlannerGpuVendor,
@@ -167,6 +168,8 @@ struct EventSink {
     // 0 ordinary; 1 panorama; 2 face preparation; 3 validation; 4 frame timing.
     panorama_phase: Arc<AtomicU64>,
     panorama_images: Arc<AtomicBool>,
+    // Route A side (issue #19): 0 = object, 1 = background.
+    dual_side: Arc<AtomicU64>,
     emit: Arc<dyn Fn(PipelineEvent) + Send + Sync>,
     sequence: Arc<AtomicU64>,
     last_progress_milli_percent: Arc<AtomicU64>,
@@ -186,6 +189,19 @@ struct OperationContext {
 
 impl EventSink {
     fn substage(&self, stage: PipelineStage) -> Option<String> {
+        if stage == PipelineStage::DualTrain {
+            // Route A trains two sides; the side is carried by the existing
+            // `substage` field (+ `current`/`total` = 1/2, 2/2), so the
+            // frontend deserialiser needs no new fields.
+            return Some(
+                if self.dual_side.load(Ordering::Relaxed) == 1 {
+                    "background"
+                } else {
+                    "object"
+                }
+                .to_owned(),
+            );
+        }
         match (stage, self.panorama_phase.load(Ordering::Relaxed)) {
             (PipelineStage::ExtractingFrames, 4) => Some("panoramaTimestamps"),
             (PipelineStage::ExtractingFrames, 1) => {
@@ -293,6 +309,15 @@ impl EventSink {
             } else {
                 (66.0, 98.0)
             }
+        } else if stage == PipelineStage::DualTrain {
+            // Each side contributes half of the stage, so the whole global
+            // range 98.0..99.5 fills 1/2 then 2/2 without a visible jump.
+            let (start, end) = stage_progress_range(stage);
+            let side = self.dual_side.load(Ordering::Relaxed) as f32;
+            (
+                start + (end - start) * 0.5 * side,
+                start + (end - start) * 0.5 * (side + 1.0),
+            )
         } else {
             stage_progress_range(stage)
         };
@@ -522,11 +547,81 @@ pub struct PipelineRunner {
     workspace_task_id: Option<uuid::Uuid>,
     planner_enabled: bool,
     effectiveness: Option<PlannerEffectivenessTracker>,
+    dual_training: Option<DualTrainingOptions>,
+    /// Test seam: replaces the real Brush invocation for one dual side. Unset
+    /// in production, where `train_dual_job` calls `brush::train` directly.
+    #[cfg(test)]
+    dual_job_runner: Option<DualJobRunner>,
 }
+
+/// Test-only replacement for `brush::train` on one dual side. It receives the
+/// job and the resolved `alpha_mode` so a test can assert both what was
+/// requested and which sides actually ran.
+#[cfg(test)]
+type DualJobRunner = Arc<
+    dyn Fn(
+            crate::pipeline::brush_dual::DualJob,
+            Option<&'static str>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<PathBuf>> + Send>>
+        + Send
+        + Sync,
+>;
 
 fn inherit_reshoot_planner_settings(source: &PipelineStateFile, target: &mut PipelineStateFile) {
     target.planner_enabled = source.planner_enabled;
     target.resolution_policy_version = source.resolution_policy_version;
+}
+
+/// Opt-in route-A dual training (issue #19).
+///
+/// `None` (the default) leaves the single-training path byte-for-byte
+/// unchanged. When set, the pipeline runs one extra stage after `final.ply` is
+/// published: the same capture is trained twice (object masks, then background
+/// masks) and both outputs are published as derived assets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DualTrainingOptions {
+    /// `None` keeps Brush's historical masked behaviour (issue #9 default).
+    pub alpha_mode: Option<&'static str>,
+    /// Mask erosion applied when assembling both datasets.
+    pub erode_px: u8,
+    /// Training steps per side. `None` derives them from the quality preset.
+    pub steps: Option<usize>,
+    /// Working resolution per side. `None` derives it from the quality preset.
+    pub max_resolution: Option<u32>,
+}
+
+impl DualTrainingOptions {
+    /// Route A defaults: no alpha override (byte-identical to issue #9), the
+    /// acceptance runs' 1px mask erosion, and the quality preset's step count.
+    pub fn new() -> Self {
+        Self {
+            alpha_mode: None,
+            erode_px: 1,
+            steps: None,
+            max_resolution: None,
+        }
+    }
+
+    /// Narrows the CLI spelling so an unknown mode fails before Brush starts.
+    pub fn with_alpha_mode(mut self, value: Option<&str>) -> Result<Self> {
+        self.alpha_mode = match value {
+            None | Some("") => None,
+            Some("masked") => Some("masked"),
+            Some("transparent") => Some("transparent"),
+            Some(other) => {
+                return Err(SplatError::Process(format!(
+                    "未知的双训练 alpha-mode：{other}（只支持 masked / transparent）"
+                )))
+            }
+        };
+        Ok(self)
+    }
+}
+
+impl Default for DualTrainingOptions {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 fn reshoot_project_name(source_name: &str) -> String {
@@ -572,6 +667,7 @@ impl PipelineRunner {
                 bound_operation: None,
                 panorama_phase: Arc::new(AtomicU64::new(0)),
                 panorama_images: Arc::new(AtomicBool::new(false)),
+                dual_side: Arc::new(AtomicU64::new(0)),
                 emit: Arc::new(emit),
                 sequence: Arc::new(AtomicU64::new(0)),
                 last_progress_milli_percent: Arc::new(AtomicU64::new(0)),
@@ -585,7 +681,35 @@ impl PipelineRunner {
             workspace_task_id: None,
             planner_enabled,
             effectiveness: None,
+            dual_training: None,
+            #[cfg(test)]
+            dual_job_runner: None,
         }
+    }
+
+    /// Test-only: replace Brush for each dual side with `runner`.
+    #[cfg(test)]
+    fn with_dual_job_runner(
+        mut self,
+        runner: impl Fn(
+                crate::pipeline::brush_dual::DualJob,
+                Option<&'static str>,
+            )
+                -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<PathBuf>> + Send>>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        self.dual_job_runner = Some(Arc::new(runner));
+        self
+    }
+
+    /// Opts this runner into route-A dual training (issue #19). Without this
+    /// call the pipeline never runs `PipelineStage::DualTrain`, so the default
+    /// single-training path is unchanged.
+    pub fn with_dual_training(mut self, options: Option<DualTrainingOptions>) -> Self {
+        self.dual_training = options;
+        self
     }
 
     pub fn with_generation_policy(
@@ -1943,6 +2067,328 @@ impl PipelineRunner {
         self.events
             .stage(PipelineStage::Segment, 1.0, "分割阶段完成（0 帧 mask）");
         Ok(())
+    }
+
+    /// Route-A dual training (issue #19): train the object side, then the
+    /// background side, and publish both as derived assets.
+    ///
+    /// This runs *after* `final.ply` is published, so it never owns the
+    /// training output and never overwrites it — it only adds
+    /// `assets/object-01.ply` and `assets/background.ply`. Resume rule: each
+    /// side has its own completion flag, so a rerun retrains only the side
+    /// that is still missing; a failed object side stops before the background
+    /// side burns GPU time on a split that is already broken.
+    async fn run_dual_train_stage(
+        &self,
+        paths: &ProjectPaths,
+        state: &mut PipelineStateFile,
+        project_manager: &ProjectManager,
+        model: &Path,
+        acceleration: &crate::engines::ColmapAccelerationStatus,
+        options: &DualTrainingOptions,
+    ) -> Result<()> {
+        if state.dual_train.object_complete && state.dual_train.background_complete {
+            self.events.stage(
+                PipelineStage::DualTrain,
+                1.0,
+                "已复用双训练检查点（object / background 均已完成）",
+            );
+            return Ok(());
+        }
+
+        // Fail before Brush starts rather than half-way through a side: route A
+        // needs one per-frame mask per training image.
+        if count_sidecar_masks(&paths.masks).await? == 0 {
+            return Err(SplatError::Process(format!(
+                "双训练需要逐帧 mask，但 {} 为空；请先运行分割阶段再开启双训练",
+                paths.masks.display()
+            )));
+        }
+
+        self.events.stage(
+            PipelineStage::DualTrain,
+            0.0,
+            "正在准备双训练数据集（物体层 / 背景层）",
+        );
+        let dual_root = paths.work.join("dual");
+        let dataset_root = dual_root.join("datasets");
+        // Re-assemble from scratch: a resumed run must not copy over frames and
+        // masks left by the previous attempt (Windows can hold those handles).
+        reset_directory(&dataset_root).await?;
+        let specs = super::brush_datasets::dual_dataset_specs(options.erode_px);
+        let datasets = super::brush_datasets::prepare_datasets(
+            &dataset_root,
+            &paths.frames,
+            model,
+            Some(&paths.masks),
+            &specs,
+        )
+        .await?;
+        let jobs = super::brush_dual::plan_dual_training(
+            &datasets,
+            &dual_root.join("brush"),
+            &specs[0].name,
+            &specs[1].name,
+        )?;
+
+        // Freeze the recipe and alpha_mode once, so a resumed run retrains the
+        // missing side with the same settings and both sides match.
+        if state.dual_train.alpha_mode.is_none() && options.alpha_mode.is_some() {
+            state.dual_train.alpha_mode = options.alpha_mode.map(str::to_owned);
+        }
+        state.dual_train.erode_px = options.erode_px;
+        // Brush takes `Option<&'static str>`; map the persisted spelling back
+        // onto the two literals so no borrow of `state` outlives the call.
+        let alpha_mode: Option<&'static str> = match state.dual_train.alpha_mode.as_deref() {
+            Some("masked") => Some("masked"),
+            Some("transparent") => Some("transparent"),
+            _ => None,
+        };
+        let preset = self.dual_training_preset(state, options);
+        state.stage = PipelineStage::DualTrain;
+        project_manager.write_state(&paths.state, state).await?;
+        self.log_dual_profile(acceleration, &preset);
+
+        if state.dual_train.object_complete {
+            // Only the background side is missing.
+            let background = self
+                .train_dual_job(paths, &jobs[1], alpha_mode, preset, acceleration)
+                .await?;
+            super::brush_dual::verify_dual_outputs(&super::brush_dual::DualTrainingOutcome {
+                object: jobs[0].output_directory.join(&jobs[0].export_name),
+                background: background.clone(),
+            })?;
+            state.dual_train.background_complete = true;
+            project_manager.write_state(&paths.state, state).await?;
+            self.publish_dual_assets(
+                paths,
+                &jobs[0].output_directory.join(&jobs[0].export_name),
+                &background,
+            )
+            .await?;
+            return Ok(());
+        }
+
+        // Object first; `run_dual_training` stops at the first failure, which
+        // is exactly the "object 失败即停" rule.
+        let outcome = super::brush_dual::run_dual_training(&jobs, |job| {
+            self.train_dual_job_owned(paths, job, alpha_mode, preset, acceleration)
+        })
+        .await?;
+        // Reaching here means both sides trained; object is checkpointed first
+        // so a crash during the background verification only retrains the
+        // missing side on the next run.
+        state.dual_train.object_complete = true;
+        project_manager.write_state(&paths.state, state).await?;
+        self.events.stage(
+            PipelineStage::DualTrain,
+            0.5,
+            "训练物体层 (1/2) 完成，继续训练背景层 (2/2)",
+        );
+        super::brush_dual::verify_dual_outputs(&outcome)?;
+        state.dual_train.background_complete = true;
+        project_manager.write_state(&paths.state, state).await?;
+        self.publish_dual_assets(paths, &outcome.object, &outcome.background)
+            .await
+    }
+
+    /// Borrow-flavoured variant used outside `run_dual_training`'s callback.
+    fn log_dual_profile(
+        &self,
+        acceleration: &crate::engines::ColmapAccelerationStatus,
+        preset: &crate::presets::BrushTrainingPreset,
+    ) {
+        self.log_brush_profile(
+            "DualTrainProfile",
+            &ResolvedBrushTrainingPreset {
+                profile: crate::presets::BrushTrainingProfile::Legacy,
+                detected_total_memory_mb: acceleration.usable_gpu_total_memory_mb(),
+                configured_max_splats: preset.max_splats,
+                panorama: None,
+                preset: *preset,
+            },
+            EventLevel::Info,
+        );
+    }
+
+    async fn train_dual_job_owned(
+        &self,
+        paths: &ProjectPaths,
+        job: crate::pipeline::brush_dual::DualJob,
+        alpha_mode: Option<&'static str>,
+        preset: crate::presets::BrushTrainingPreset,
+        acceleration: &crate::engines::ColmapAccelerationStatus,
+    ) -> Result<PathBuf> {
+        self.train_dual_job(paths, &job, alpha_mode, preset, acceleration)
+            .await
+    }
+
+    async fn train_dual_job(
+        &self,
+        paths: &ProjectPaths,
+        job: &crate::pipeline::brush_dual::DualJob,
+        alpha_mode: Option<&'static str>,
+        preset: crate::presets::BrushTrainingPreset,
+        acceleration: &crate::engines::ColmapAccelerationStatus,
+    ) -> Result<PathBuf> {
+        let side = job.polarity;
+        self.events.dual_side.store(
+            u64::from(u8::from(side == SidePolarity::Background)),
+            Ordering::Relaxed,
+        );
+        let ordinal = u64::from(side != SidePolarity::Object) + 1;
+        let message = if side == SidePolarity::Object {
+            "开始训练物体层 (1/2)"
+        } else {
+            "开始训练背景层 (2/2)"
+        };
+        self.events.send(
+            PipelineStage::DualTrain,
+            Some(PipelineEngine::Brush),
+            EventKind::Stage,
+            EventLevel::Info,
+            Some(0.0),
+            false,
+            message,
+            Some(ordinal),
+            Some(2),
+            None,
+        );
+        let started = Instant::now();
+        let gpu_launch_policy = brush::BrushGpuLaunchPolicy::from_acceleration(acceleration);
+        let observer = self.process_observer(
+            PipelineStage::DualTrain,
+            PipelineEngine::Brush,
+            Some(preset.total_steps as u64),
+            ObserverMode::Brush,
+        );
+        let log_path = paths.logs.join(if side == SidePolarity::Object {
+            "dual-object.log"
+        } else {
+            "dual-background.log"
+        });
+        #[cfg(test)]
+        if let Some(runner) = &self.dual_job_runner {
+            let trained = runner(job.clone(), alpha_mode).await?;
+            self.events.send(
+                PipelineStage::DualTrain,
+                Some(PipelineEngine::Brush),
+                EventKind::Stage,
+                EventLevel::Info,
+                Some(1.0),
+                false,
+                format!(
+                    "{}层训练完成",
+                    if side == SidePolarity::Object {
+                        "物体"
+                    } else {
+                        "背景"
+                    }
+                ),
+                Some(ordinal),
+                Some(2),
+                None,
+            );
+            return Ok(trained);
+        }
+        let trained = brush::train(
+            &self.engines.brush,
+            &job.dataset,
+            &job.output_directory,
+            brush::BrushTrainingOptions {
+                alpha_mode,
+                warm: None,
+                preset,
+                panorama: false,
+                log_path,
+                gpu_launch_policy: &gpu_launch_policy,
+                export_name: &job.export_name,
+                invert_masks: false,
+            },
+            &self.process_manager,
+            Some(observer),
+        )
+        .await?;
+        self.events.send(
+            PipelineStage::DualTrain,
+            Some(PipelineEngine::Brush),
+            EventKind::Stage,
+            EventLevel::Info,
+            Some(1.0),
+            false,
+            format!(
+                "{}层训练完成（{:.1}s）",
+                if side == SidePolarity::Object {
+                    "物体"
+                } else {
+                    "背景"
+                },
+                started.elapsed().as_secs_f64()
+            ),
+            Some(ordinal),
+            Some(2),
+            None,
+        );
+        Ok(trained)
+    }
+
+    async fn publish_dual_assets(
+        &self,
+        paths: &ProjectPaths,
+        object_trained: &Path,
+        background_trained: &Path,
+    ) -> Result<()> {
+        self.events
+            .stage(PipelineStage::DualTrain, 1.0, "正在校验并发布分层资产");
+        let root = paths.project.clone();
+        let object = object_trained.to_path_buf();
+        let background = background_trained.to_path_buf();
+        crate::presets::spawn_pipeline_blocking(move || {
+            crate::reconstruction::assets::publish_trained_ply(
+                &root,
+                crate::reconstruction::assets::AssetKind::Object,
+                crate::reconstruction::assets::FIRST_OBJECT_INDEX,
+                &object,
+            )?;
+            crate::reconstruction::assets::publish_trained_ply(
+                &root,
+                crate::reconstruction::assets::AssetKind::Background,
+                crate::reconstruction::assets::BACKGROUND_INDEX,
+                &background,
+            )
+        })
+        .await
+        .map_err(|error| SplatError::Process(format!("分层资产发布任务失败：{error}")))??;
+        self.events
+            .stage(PipelineStage::DualTrain, 1.0, "分层资产已发布");
+        Ok(())
+    }
+
+    fn dual_training_preset(
+        &self,
+        state: &PipelineStateFile,
+        options: &DualTrainingOptions,
+    ) -> crate::presets::BrushTrainingPreset {
+        // Reuse the resolved single-run preset so route A trains under the same
+        // budget as the main run, then let explicit CLI values override.
+        let mut preset = state
+            .brush_training
+            .resolved
+            .map(|resolved| resolved.preset)
+            .unwrap_or(crate::presets::BrushTrainingPreset {
+                total_steps: 300,
+                max_resolution: 480,
+                refine_every: 200,
+                max_splats: None,
+                densification: None,
+            });
+        if let Some(steps) = options.steps {
+            preset.total_steps = steps;
+        }
+        if let Some(max_resolution) = options.max_resolution {
+            preset.max_resolution = max_resolution;
+        }
+        preset
     }
 
     pub async fn resume(&self, project_id: uuid::Uuid) -> Result<PipelineResult> {
@@ -3963,9 +4409,29 @@ impl PipelineRunner {
         let ply = inspect_gaussian_ply(&candidate)?;
         let final_ply = paths.project.join("final.ply");
         atomic_replace_file(&candidate, &final_ply).await?;
-        state.stage = PipelineStage::Completed;
+        state.stage = PipelineStage::Exporting;
         project_manager.write_state(&paths.state, &state).await?;
 
+        // Route A (#19) is opt-in. It runs *after* `final.ply` is published so
+        // the manifest's source block can hash it, and it only adds derived
+        // assets — the single-training path without `dual_training` still goes
+        // straight from Exporting to Completed.
+        if let Some(options) = self.dual_training.clone() {
+            state.stage = PipelineStage::DualTrain;
+            project_manager.write_state(&paths.state, &state).await?;
+            self.run_dual_train_stage(
+                &paths,
+                &mut state,
+                project_manager,
+                &model,
+                acceleration,
+                &options,
+            )
+            .await?;
+        }
+
+        state.stage = PipelineStage::Completed;
+        project_manager.write_state(&paths.state, &state).await?;
         let completed_at = Utc::now();
         let duration_ms = metadata.duration_ms.unwrap_or(0).saturating_add(
             metadata
@@ -5288,6 +5754,29 @@ async fn count_image_files(directory: &Path) -> Result<u64> {
     .map_err(|error| SplatError::Process(format!("无法统计输入画面：{error}")))?
 }
 
+/// Number of per-frame sidecar masks in `masks`. Route A needs one per training
+/// image, so a zero here is a hard error before any Brush process starts.
+async fn count_sidecar_masks(masks: &Path) -> Result<u64> {
+    let mut entries = match tokio::fs::read_dir(masks).await {
+        Ok(entries) => entries,
+        // A missing directory is the same failure as an empty one.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.into()),
+    };
+    let mut count = 0_u64;
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+        {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 async fn ensure_reshoot_input_is_new(
     source_project: &Path,
     stored_source: &Path,
@@ -6395,6 +6884,294 @@ pub fn default_engine_paths(engine_root: Option<PathBuf>) -> EnginePaths {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Minimal Gaussian PLY the route-A publish path accepts.
+    fn gaussian_ply_bytes(splats: usize) -> Vec<u8> {
+        let header = format!(
+            "ply\nformat binary_little_endian 1.0\nelement vertex {splats}\n\
+             property float x\nproperty float y\nproperty float z\n\
+             property float f_dc_0\nproperty float opacity\n\
+             property float scale_0\nproperty float rot_0\nend_header\n"
+        );
+        let mut bytes = header.into_bytes();
+        bytes.extend(std::iter::repeat(0_u8).take(splats * 7 * 4));
+        bytes
+    }
+
+    fn cpu_acceleration() -> crate::engines::ColmapAccelerationStatus {
+        use crate::engines::{
+            AccelerationReasonCode, AccelerationRequirements, ColmapAccelerationStatus,
+            ColmapBackend, GpuDetectionState,
+        };
+        ColmapAccelerationStatus {
+            backend: ColmapBackend::Cpu,
+            detection_state: GpuDetectionState::Unavailable,
+            reason_code: AccelerationReasonCode::NoNvidiaGpu,
+            reason: String::new(),
+            device: None,
+            requirements: AccelerationRequirements {
+                minimum_driver_version: "580.00".into(),
+                minimum_compute_capability: "7.5".into(),
+            },
+            detected_nvidia_device_count: 0,
+        }
+    }
+
+    /// Records which dual sides ran (and with which alpha mode) and writes the
+    /// export the real Brush would have produced. The seam keeps the tests
+    /// hermetic: no Windows binary, no GPU, no multi-minute training.
+    fn recording_dual_runner() -> (
+        Arc<std::sync::Mutex<Vec<(SidePolarity, Option<&'static str>)>>>,
+        impl Fn(
+                crate::pipeline::brush_dual::DualJob,
+                Option<&'static str>,
+            )
+                -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<PathBuf>> + Send>>
+            + Send
+            + Sync
+            + 'static,
+    ) {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        let runner = move |job: crate::pipeline::brush_dual::DualJob,
+                           alpha_mode: Option<&'static str>| {
+            recorded.lock().unwrap().push((job.polarity, alpha_mode));
+            let export = job.output_directory.join(&job.export_name);
+            Box::pin(async move {
+                tokio::fs::create_dir_all(&job.output_directory).await?;
+                tokio::fs::write(&export, gaussian_ply_bytes(1)).await?;
+                Ok(export)
+            })
+                as std::pin::Pin<Box<dyn std::future::Future<Output = Result<PathBuf>> + Send>>
+        };
+        (calls, runner)
+    }
+
+    async fn dual_project(tmp: &Path, with_masks: bool) -> (ProjectPaths, ProjectManager) {
+        let project_manager = ProjectManager::with_root(tmp.join("projects"));
+        let paths = ProjectPaths::existing(uuid::Uuid::new_v4(), tmp.join("project"));
+        // Brush writes its log into `logs/`; the real pipeline creates it first.
+        tokio::fs::create_dir_all(&paths.logs).await.unwrap();
+        tokio::fs::create_dir_all(&paths.frames).await.unwrap();
+        tokio::fs::create_dir_all(&paths.masks).await.unwrap();
+        tokio::fs::write(paths.frames.join("frame_000001.jpg"), b"x")
+            .await
+            .unwrap();
+        if with_masks {
+            let mask = image::GrayImage::from_pixel(4, 4, image::Luma([255]));
+            mask.save(paths.masks.join("frame_000001.png")).unwrap();
+        }
+        let model = paths.colmap.join("sparse").join("0").join("real").join("0");
+        tokio::fs::create_dir_all(&model).await.unwrap();
+        for name in ["cameras.bin", "images.bin", "points3D.bin"] {
+            tokio::fs::write(model.join(name), b"stub").await.unwrap();
+        }
+        // `publish_trained_ply` hashes final.ply for the manifest source block.
+        tokio::fs::write(paths.project.join("final.ply"), gaussian_ply_bytes(2))
+            .await
+            .unwrap();
+        (paths, project_manager)
+    }
+
+    #[tokio::test]
+    async fn dual_train_stage_publishes_both_sides_and_resumes_only_the_missing_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (paths, project_manager) = dual_project(tmp.path(), true).await;
+        let (calls, runner_impl) = recording_dual_runner();
+        let runner =
+            PipelineRunner::new(EnginePaths::from_root(tmp.path().join("engines")), |_| {})
+                .with_dual_job_runner(runner_impl);
+        let model = paths.colmap.join("sparse").join("0").join("real").join("0");
+        let mut state = PipelineStateFile::created(Quality::Balanced);
+        let options = DualTrainingOptions {
+            steps: Some(5),
+            max_resolution: Some(64),
+            ..DualTrainingOptions::new()
+        };
+
+        runner
+            .run_dual_train_stage(
+                &paths,
+                &mut state,
+                &project_manager,
+                &model,
+                &cpu_acceleration(),
+                &options,
+            )
+            .await
+            .unwrap();
+        assert!(state.dual_train.object_complete);
+        assert!(state.dual_train.background_complete);
+        assert_eq!(state.stage, PipelineStage::DualTrain);
+        // Both sides ran, object before background, and both assets published.
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![
+                (SidePolarity::Object, None),
+                (SidePolarity::Background, None)
+            ]
+        );
+        assert!(paths.project.join("assets/object-01.ply").is_file());
+        assert!(paths.project.join("assets/background.ply").is_file());
+        // `final.ply` is untouched and still describes the manifest source.
+        assert_eq!(
+            std::fs::read(paths.project.join("final.ply")).unwrap(),
+            gaussian_ply_bytes(2)
+        );
+        let manifest = crate::reconstruction::assets::read_manifest(&paths.project.join("assets"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(manifest.assets.len(), 2);
+        assert_eq!(manifest.source.splat_count, 2);
+
+        // Resume with object done: only the background side reruns.
+        calls.lock().unwrap().clear();
+        let mut resumed = state.clone();
+        resumed.dual_train.background_complete = false;
+        runner
+            .run_dual_train_stage(
+                &paths,
+                &mut resumed,
+                &project_manager,
+                &model,
+                &cpu_acceleration(),
+                &options,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![(SidePolarity::Background, None)]
+        );
+        assert!(resumed.dual_train.background_complete);
+
+        // Both flags set: a finished split never retrains.
+        calls.lock().unwrap().clear();
+        runner
+            .run_dual_train_stage(
+                &paths,
+                &mut resumed,
+                &project_manager,
+                &model,
+                &cpu_acceleration(),
+                &options,
+            )
+            .await
+            .unwrap();
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dual_train_alpha_mode_defaults_to_none_and_is_only_passed_when_configured() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (paths, project_manager) = dual_project(tmp.path(), true).await;
+        let (calls, runner_impl) = recording_dual_runner();
+        let runner =
+            PipelineRunner::new(EnginePaths::from_root(tmp.path().join("engines")), |_| {})
+                .with_dual_job_runner(runner_impl);
+        let model = paths.colmap.join("sparse").join("0").join("real").join("0");
+
+        // Default: Brush receives no alpha mode, matching the single run.
+        let mut default_state = PipelineStateFile::created(Quality::Balanced);
+        let options = DualTrainingOptions {
+            steps: Some(3),
+            max_resolution: Some(32),
+            ..DualTrainingOptions::new()
+        };
+        assert_eq!(options.alpha_mode, None);
+        runner
+            .run_dual_train_stage(
+                &paths,
+                &mut default_state,
+                &project_manager,
+                &model,
+                &cpu_acceleration(),
+                &options,
+            )
+            .await
+            .unwrap();
+        assert_eq!(default_state.dual_train.alpha_mode, None);
+        assert!(calls.lock().unwrap().iter().all(|(_, mode)| mode.is_none()));
+
+        // Explicit transparent reaches both sides and is frozen in the checkpoint.
+        calls.lock().unwrap().clear();
+        let mut transparent_state = PipelineStateFile::created(Quality::Balanced);
+        let options = DualTrainingOptions {
+            alpha_mode: Some("transparent"),
+            steps: Some(3),
+            max_resolution: Some(32),
+            ..DualTrainingOptions::new()
+        };
+        runner
+            .run_dual_train_stage(
+                &paths,
+                &mut transparent_state,
+                &project_manager,
+                &model,
+                &cpu_acceleration(),
+                &options,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            transparent_state.dual_train.alpha_mode.as_deref(),
+            Some("transparent")
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![
+                (SidePolarity::Object, Some("transparent")),
+                (SidePolarity::Background, Some("transparent"))
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn dual_train_stage_fails_before_training_when_masks_are_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (paths, project_manager) = dual_project(tmp.path(), false).await;
+        let (calls, runner_impl) = recording_dual_runner();
+        let runner =
+            PipelineRunner::new(EnginePaths::from_root(tmp.path().join("engines")), |_| {})
+                .with_dual_job_runner(runner_impl);
+        let model = paths.colmap.join("sparse").join("0").join("real").join("0");
+        let mut state = PipelineStateFile::created(Quality::Balanced);
+        let error = runner
+            .run_dual_train_stage(
+                &paths,
+                &mut state,
+                &project_manager,
+                &model,
+                &cpu_acceleration(),
+                &DualTrainingOptions::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("mask"), "{error}");
+        // Nothing was trained and no checkpoint was flipped.
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(!state.dual_train.object_complete);
+        assert!(!state.dual_train.background_complete);
+    }
+
+    #[test]
+    fn dual_training_options_reject_unknown_alpha_modes_immediately() {
+        assert!(
+            DualTrainingOptions::new()
+                .with_alpha_mode(Some("transparent"))
+                .unwrap()
+                .alpha_mode
+                == Some("transparent")
+        );
+        assert!(DualTrainingOptions::new()
+            .with_alpha_mode(None)
+            .unwrap()
+            .alpha_mode
+            .is_none());
+        assert!(DualTrainingOptions::new()
+            .with_alpha_mode(Some("opaque"))
+            .is_err());
+    }
 
     #[tokio::test]
     async fn segment_stage_writes_checkpoint_and_resumes() {
@@ -9084,6 +9861,7 @@ mod tests {
             bound_operation: None,
             panorama_phase: Arc::new(AtomicU64::new(0)),
             panorama_images: Arc::new(AtomicBool::new(false)),
+            dual_side: Arc::new(AtomicU64::new(0)),
             emit: Arc::new(move |event| captured.lock().unwrap().push(event.sequence)),
             sequence: Arc::new(AtomicU64::new(0)),
             last_progress_milli_percent: Arc::new(AtomicU64::new(0)),
@@ -9103,6 +9881,7 @@ mod tests {
         let sink = EventSink {
             panorama_phase: Arc::new(AtomicU64::new(0)),
             panorama_images: Arc::new(AtomicBool::new(false)),
+            dual_side: Arc::new(AtomicU64::new(0)),
             context: Default::default(),
             bound_operation: None,
             emit: Arc::new(move |event| captured.lock().unwrap().push(event)),
@@ -9135,6 +9914,7 @@ mod tests {
             bound_operation: None,
             panorama_phase: Arc::new(AtomicU64::new(2)),
             panorama_images: Arc::new(AtomicBool::new(false)),
+            dual_side: Arc::new(AtomicU64::new(0)),
             emit: Arc::new(move |event| captured.lock().unwrap().push(event)),
             sequence: Arc::new(AtomicU64::new(0)),
             last_progress_milli_percent: Arc::new(AtomicU64::new(0)),

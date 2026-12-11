@@ -14,6 +14,10 @@ pub enum PipelineStage {
     Segment,
     TrainingSplats,
     Exporting,
+    /// Route-A dual training (issue #19). Runs *after* `final.ply` is
+    /// published: it only adds `assets/object-01.ply` and
+    /// `assets/background.ply`, it never touches the training output.
+    DualTrain,
     Completed,
     Failed,
     Cancelled,
@@ -38,6 +42,12 @@ impl PipelineStage {
                 | (Segment, TrainingSplats)
                 | (TrainingSplats, Exporting)
                 | (Exporting, Completed)
+                // Route A (#19) is an opt-in stage between publishing
+                // `final.ply` and completion. The direct
+                // `Exporting -> Completed` edge above stays, so every
+                // single-training run keeps its existing path unchanged.
+                | (Exporting, DualTrain)
+                | (DualTrain, Completed)
         )
     }
 }
@@ -57,5 +67,22 @@ mod tests {
         assert!(TrainingSplats.can_transition_to(Failed));
         assert!(!Matching.can_transition_to(PlanningFrames));
         assert!(!Completed.can_transition_to(Failed));
+    }
+
+    #[test]
+    fn dual_train_is_reachable_only_after_publishing_and_keeps_the_single_run_path() {
+        // The default single-training path must stay `Exporting -> Completed`.
+        assert!(Exporting.can_transition_to(Completed));
+        // Opt-in route A runs after the publish step, never before training.
+        assert!(Exporting.can_transition_to(DualTrain));
+        assert!(DualTrain.can_transition_to(Completed));
+        assert!(!TrainingSplats.can_transition_to(DualTrain));
+        assert!(!Segment.can_transition_to(DualTrain));
+        assert!(!DualTrain.can_transition_to(Exporting));
+        assert!(!DualTrain.can_transition_to(TrainingSplats));
+        // Terminal and failure edges stay available from the new stage.
+        assert!(DualTrain.can_transition_to(Failed));
+        assert!(DualTrain.can_transition_to(Cancelled));
+        assert!(!Completed.can_transition_to(DualTrain));
     }
 }

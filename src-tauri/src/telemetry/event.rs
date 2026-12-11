@@ -72,6 +72,7 @@ pub enum TelemetryStage {
     Segment,
     TrainingSplats,
     Exporting,
+    DualTrain,
     Unknown,
 }
 
@@ -87,6 +88,7 @@ impl TelemetryStage {
             PipelineStage::Segment => Some(Self::Segment),
             PipelineStage::TrainingSplats => Some(Self::TrainingSplats),
             PipelineStage::Exporting => Some(Self::Exporting),
+            PipelineStage::DualTrain => Some(Self::DualTrain),
             PipelineStage::Created
             | PipelineStage::PlanningFrames
             | PipelineStage::Completed

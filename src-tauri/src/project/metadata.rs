@@ -460,12 +460,35 @@ pub struct PipelineStateFile {
     pub brush_training: BrushTrainingCheckpoint,
     #[serde(default)]
     pub segment: SegmentCheckpoint,
+    #[serde(default)]
+    pub dual_train: DualTrainCheckpoint,
     pub features_complete: bool,
     pub matching_complete: bool,
     pub reconstruction_complete: bool,
     pub brush_complete: bool,
     #[serde(default)]
     pub reshoot: Option<ReshootState>,
+}
+
+/// Route-A dual training checkpoint (issue #19). Records one completion flag
+/// per side so a resumed run only retrains the side that is still missing.
+/// `alpha_mode` is frozen with the checkpoint: the two sides must be trained
+/// with the same mode for their outputs to be comparable. Absent on projects
+/// that never opted into route A (`serde(default)` keeps old `state.json`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DualTrainCheckpoint {
+    #[serde(default)]
+    pub object_complete: bool,
+    #[serde(default)]
+    pub background_complete: bool,
+    /// `None` (the default) keeps Brush's historical masked behaviour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha_mode: Option<String>,
+    /// Erosion radius used when the datasets were assembled, so a resume
+    /// rebuilds the same masks.
+    #[serde(default)]
+    pub erode_px: u8,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -534,6 +557,7 @@ impl PipelineStateFile {
             bridge_backfill: BridgeBackfillCheckpoint::default(),
             brush_training: BrushTrainingCheckpoint::default(),
             segment: SegmentCheckpoint::default(),
+            dual_train: DualTrainCheckpoint::default(),
             features_complete: false,
             matching_complete: false,
             reconstruction_complete: false,
@@ -658,6 +682,33 @@ mod tests {
             None,
             "legacy reshoot checkpoints must not silently opt into the new image semantics"
         );
+    }
+
+    #[test]
+    fn dual_train_checkpoint_round_trips_and_old_states_default_to_absent() {
+        let mut state = PipelineStateFile::created(Quality::Balanced);
+        // Default: route A was never requested, and alpha_mode keeps Brush's
+        // historical behaviour.
+        let fresh: PipelineStateFile =
+            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert_eq!(fresh.dual_train, DualTrainCheckpoint::default());
+        assert_eq!(fresh.dual_train.alpha_mode, None);
+        assert!(!fresh.dual_train.object_complete);
+        assert!(!fresh.dual_train.background_complete);
+
+        state.dual_train.object_complete = true;
+        state.dual_train.alpha_mode = Some("transparent".into());
+        state.dual_train.erode_px = 1;
+        let restored: PipelineStateFile =
+            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert_eq!(restored.dual_train, state.dual_train);
+
+        // A state.json written before #19 must still load, with route A absent.
+        let json = r#"{"stage":"exporting","preset":"balanced","video":null,
+          "frames":null,"featuresComplete":true,"matchingComplete":true,
+          "reconstructionComplete":true,"brushComplete":true}"#;
+        let legacy: PipelineStateFile = serde_json::from_str(json).unwrap();
+        assert_eq!(legacy.dual_train, DualTrainCheckpoint::default());
     }
 
     #[test]
