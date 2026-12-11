@@ -558,14 +558,22 @@ pub struct PipelineRunner {
 /// job and the resolved `alpha_mode` so a test can assert both what was
 /// requested and which sides actually ran.
 #[cfg(test)]
-type DualJobRunner = Arc<
-    dyn Fn(
-            crate::pipeline::brush_dual::DualJob,
-            Option<&'static str>,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<PathBuf>> + Send>>
-        + Send
-        + Sync,
->;
+type DualJobFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Result<PathBuf>> + Send>>;
+
+#[cfg(test)]
+type DualJobFn = dyn Fn(crate::pipeline::brush_dual::DualJob, Option<&'static str>) -> DualJobFuture
+    + Send
+    + Sync;
+
+#[cfg(test)]
+type DualJobRunner = Arc<DualJobFn>;
+
+/// One recorded dual-side invocation: which side, and the alpha mode it got.
+#[cfg(test)]
+type DualJobCall = (SidePolarity, Option<&'static str>);
+
+#[cfg(test)]
+type DualJobCalls = Arc<std::sync::Mutex<Vec<DualJobCall>>>;
 
 fn inherit_reshoot_planner_settings(source: &PipelineStateFile, target: &mut PipelineStateFile) {
     target.planner_enabled = source.planner_enabled;
@@ -691,11 +699,7 @@ impl PipelineRunner {
     #[cfg(test)]
     fn with_dual_job_runner(
         mut self,
-        runner: impl Fn(
-                crate::pipeline::brush_dual::DualJob,
-                Option<&'static str>,
-            )
-                -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<PathBuf>> + Send>>
+        runner: impl Fn(crate::pipeline::brush_dual::DualJob, Option<&'static str>) -> DualJobFuture
             + Send
             + Sync
             + 'static,
@@ -4420,7 +4424,7 @@ impl PipelineRunner {
             state.stage = PipelineStage::DualTrain;
             project_manager.write_state(&paths.state, &state).await?;
             self.run_dual_train_stage(
-                &paths,
+                paths,
                 &mut state,
                 project_manager,
                 &model,
@@ -6894,7 +6898,7 @@ mod tests {
              property float scale_0\nproperty float rot_0\nend_header\n"
         );
         let mut bytes = header.into_bytes();
-        bytes.extend(std::iter::repeat(0_u8).take(splats * 7 * 4));
+        bytes.extend(std::iter::repeat_n(0_u8, splats * 7 * 4));
         bytes
     }
 
@@ -6920,13 +6924,13 @@ mod tests {
     /// Records which dual sides ran (and with which alpha mode) and writes the
     /// export the real Brush would have produced. The seam keeps the tests
     /// hermetic: no Windows binary, no GPU, no multi-minute training.
+    // The second element is an `impl Fn` seam, so naming it in a type alias
+    // would need `impl Trait` in type position (unstable). Allow the linter
+    // here rather than contort a test helper.
+    #[allow(clippy::type_complexity)]
     fn recording_dual_runner() -> (
-        Arc<std::sync::Mutex<Vec<(SidePolarity, Option<&'static str>)>>>,
-        impl Fn(
-                crate::pipeline::brush_dual::DualJob,
-                Option<&'static str>,
-            )
-                -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<PathBuf>> + Send>>
+        DualJobCalls,
+        impl Fn(crate::pipeline::brush_dual::DualJob, Option<&'static str>) -> DualJobFuture
             + Send
             + Sync
             + 'static,
@@ -6937,12 +6941,12 @@ mod tests {
                            alpha_mode: Option<&'static str>| {
             recorded.lock().unwrap().push((job.polarity, alpha_mode));
             let export = job.output_directory.join(&job.export_name);
-            Box::pin(async move {
+            let future: DualJobFuture = Box::pin(async move {
                 tokio::fs::create_dir_all(&job.output_directory).await?;
                 tokio::fs::write(&export, gaussian_ply_bytes(1)).await?;
                 Ok(export)
-            })
-                as std::pin::Pin<Box<dyn std::future::Future<Output = Result<PathBuf>> + Send>>
+            });
+            future
         };
         (calls, runner)
     }

@@ -749,7 +749,7 @@ mod tests {
              property float scale_0\nproperty float rot_0\nend_header\n"
         );
         let mut bytes = header.into_bytes();
-        bytes.extend(std::iter::repeat(0_u8).take(splats * 7 * 4));
+        bytes.extend(std::iter::repeat_n(0_u8, splats * 7 * 4));
         bytes
     }
 
