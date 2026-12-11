@@ -2091,13 +2091,37 @@ impl PipelineRunner {
         acceleration: &crate::engines::ColmapAccelerationStatus,
         options: &DualTrainingOptions,
     ) -> Result<()> {
-        if state.dual_train.object_complete && state.dual_train.background_complete {
+        let preset = self.dual_training_preset(state, options);
+        // A checkpoint only describes the outputs it produced. If the caller now
+        // asks for a different recipe, silently reusing the old PLYs would make
+        // the CLI flag a no-op (and hide a swapped configuration). Compare the
+        // recorded recipe and invalidate instead of reusing.
+        let recipe_requested = (options.steps, options.max_resolution);
+        let recipe_recorded = (state.dual_train.steps, state.dual_train.max_resolution);
+        let recipe_matches = recipe_recorded == (None, None)
+            || recipe_requested == (None, None)
+            || recipe_requested == recipe_recorded;
+        if state.dual_train.object_complete
+            && state.dual_train.background_complete
+            && recipe_matches
+        {
             self.events.stage(
                 PipelineStage::DualTrain,
                 1.0,
                 "已复用双训练检查点（object / background 均已完成）",
             );
             return Ok(());
+        }
+        if !recipe_matches
+            && (state.dual_train.object_complete || state.dual_train.background_complete)
+        {
+            self.events.stage(
+                PipelineStage::DualTrain,
+                0.0,
+                "双训练参数已变化，重新训练两层",
+            );
+            state.dual_train.object_complete = false;
+            state.dual_train.background_complete = false;
         }
 
         // Fail before Brush starts rather than half-way through a side: route A
@@ -2141,6 +2165,8 @@ impl PipelineRunner {
             state.dual_train.alpha_mode = options.alpha_mode.map(str::to_owned);
         }
         state.dual_train.erode_px = options.erode_px;
+        state.dual_train.steps = Some(preset.total_steps);
+        state.dual_train.max_resolution = Some(preset.max_resolution);
         // Brush takes `Option<&'static str>`; map the persisted spelling back
         // onto the two literals so no borrow of `state` outlives the call.
         let alpha_mode: Option<&'static str> = match state.dual_train.alpha_mode.as_deref() {
@@ -2148,7 +2174,6 @@ impl PipelineRunner {
             Some("transparent") => Some("transparent"),
             _ => None,
         };
-        let preset = self.dual_training_preset(state, options);
         state.stage = PipelineStage::DualTrain;
         project_manager.write_state(&paths.state, state).await?;
         self.log_dual_profile(acceleration, &preset);
@@ -7118,6 +7143,84 @@ mod tests {
             .await
             .unwrap();
         assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dual_train_retrains_when_the_requested_recipe_changes() {
+        // The CLI can ask for different steps/resolution. A checkpoint that
+        // only records completion would make that flag a silent no-op, so a
+        // recipe change must invalidate both sides instead of reusing them.
+        let tmp = tempfile::tempdir().unwrap();
+        let (paths, project_manager) = dual_project(tmp.path(), true).await;
+        let (calls, runner_impl) = recording_dual_runner();
+        let runner =
+            PipelineRunner::new(EnginePaths::from_root(tmp.path().join("engines")), |_| {})
+                .with_dual_job_runner(runner_impl);
+        let model = paths.colmap.join("sparse").join("0").join("real").join("0");
+        let mut state = PipelineStateFile::created(Quality::Balanced);
+        let first = DualTrainingOptions {
+            steps: Some(5),
+            max_resolution: Some(64),
+            ..DualTrainingOptions::new()
+        };
+
+        runner
+            .run_dual_train_stage(
+                &paths,
+                &mut state,
+                &project_manager,
+                &model,
+                &cpu_acceleration(),
+                &first,
+            )
+            .await
+            .unwrap();
+        assert!(state.dual_train.object_complete && state.dual_train.background_complete);
+        assert_eq!(state.dual_train.steps, Some(5));
+        assert_eq!(state.dual_train.max_resolution, Some(64));
+
+        // Same recipe again: nothing reruns.
+        calls.lock().unwrap().clear();
+        runner
+            .run_dual_train_stage(
+                &paths,
+                &mut state,
+                &project_manager,
+                &model,
+                &cpu_acceleration(),
+                &first,
+            )
+            .await
+            .unwrap();
+        assert!(calls.lock().unwrap().is_empty());
+
+        // Different recipe: both sides rerun and the recorded recipe updates.
+        calls.lock().unwrap().clear();
+        let second = DualTrainingOptions {
+            steps: Some(9),
+            max_resolution: Some(96),
+            ..DualTrainingOptions::new()
+        };
+        runner
+            .run_dual_train_stage(
+                &paths,
+                &mut state,
+                &project_manager,
+                &model,
+                &cpu_acceleration(),
+                &second,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![
+                (SidePolarity::Object, None),
+                (SidePolarity::Background, None)
+            ]
+        );
+        assert_eq!(state.dual_train.steps, Some(9));
+        assert_eq!(state.dual_train.max_resolution, Some(96));
     }
 
     #[tokio::test]

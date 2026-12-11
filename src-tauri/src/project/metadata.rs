@@ -489,6 +489,13 @@ pub struct DualTrainCheckpoint {
     /// rebuilds the same masks.
     #[serde(default)]
     pub erode_px: u8,
+    /// Training recipe the two sides were actually trained with. Recorded so a
+    /// later invocation that asks for different steps/resolution does not
+    /// silently reuse outputs produced under the old recipe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_resolution: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
