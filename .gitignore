@@ -33,3 +33,6 @@ engines/macos/arm64/**
 
 __pycache__/
 *.pyc
+
+# Subagent scratch state (progress files), not part of the repo
+.agents/
