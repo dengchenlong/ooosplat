@@ -2098,9 +2098,15 @@ impl PipelineRunner {
         // recorded recipe and invalidate instead of reusing.
         let recipe_requested = (options.steps, options.max_resolution);
         let recipe_recorded = (state.dual_train.steps, state.dual_train.max_resolution);
-        let recipe_matches = recipe_recorded == (None, None)
-            || recipe_requested == (None, None)
-            || recipe_requested == recipe_recorded;
+        // A checkpoint with no recorded recipe predates this field; treat it as
+        // matching only when the caller also asked for nothing explicit. Asking
+        // for particular steps against an unrecorded checkpoint must retrain,
+        // otherwise the flag silently does nothing (observed on P2).
+        let recipe_matches = match (recipe_requested, recipe_recorded) {
+            ((None, None), _) => true,
+            (_, (None, None)) => false,
+            (requested, recorded) => requested == recorded,
+        };
         if state.dual_train.object_complete
             && state.dual_train.background_complete
             && recipe_matches
@@ -7221,6 +7227,50 @@ mod tests {
         );
         assert_eq!(state.dual_train.steps, Some(9));
         assert_eq!(state.dual_train.max_resolution, Some(96));
+    }
+
+    #[tokio::test]
+    async fn dual_train_retrains_when_a_legacy_checkpoint_has_no_recorded_recipe() {
+        // Think of a project whose checkpoint predates the recipe fields: the
+        // completion flags say "both sides done", but nothing records the
+        // settings. Asking for explicit steps must not be silently ignored.
+        let tmp = tempfile::tempdir().unwrap();
+        let (paths, project_manager) = dual_project(tmp.path(), true).await;
+        let (calls, runner_impl) = recording_dual_runner();
+        let runner =
+            PipelineRunner::new(EnginePaths::from_root(tmp.path().join("engines")), |_| {})
+                .with_dual_job_runner(runner_impl);
+        let model = paths.colmap.join("sparse").join("0").join("real").join("0");
+        let mut state = PipelineStateFile::created(Quality::Balanced);
+        state.dual_train.object_complete = true;
+        state.dual_train.background_complete = true;
+        assert_eq!(state.dual_train.steps, None);
+
+        let options = DualTrainingOptions {
+            steps: Some(7),
+            max_resolution: Some(64),
+            ..DualTrainingOptions::new()
+        };
+        runner
+            .run_dual_train_stage(
+                &paths,
+                &mut state,
+                &project_manager,
+                &model,
+                &cpu_acceleration(),
+                &options,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![
+                (SidePolarity::Object, None),
+                (SidePolarity::Background, None)
+            ],
+            "an unrecorded checkpoint must not swallow an explicit recipe"
+        );
+        assert_eq!(state.dual_train.steps, Some(7));
     }
 
     #[tokio::test]
