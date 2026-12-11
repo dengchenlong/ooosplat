@@ -3496,6 +3496,240 @@ fn collect_project_assets(project_root: &Path) -> Result<Vec<ProjectAssetDescrip
     Ok(assets)
 }
 
+/// Split parameters the frontend may override (issue #21). Missing fields fall
+/// back to the calibrated CLI defaults, so passing `None` reproduces
+/// `objmesh_backproject <root> <model> <masks>` exactly.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SplitObjectBackgroundParams {
+    pub vote_threshold: Option<f64>,
+    pub footprint_dilation_px: Option<f64>,
+    pub frame_fill_ratio: Option<f64>,
+    pub depth_tolerance: Option<f64>,
+    pub eps: Option<f64>,
+    pub min_points: Option<usize>,
+    pub min_cluster_points: Option<usize>,
+    pub max_distance_ratio: Option<f64>,
+    /// Explicitly disable the optional distance gate when the frontend sends
+    /// `maxDistanceRatio: null`.
+    pub disable_max_distance_ratio: Option<bool>,
+}
+
+impl SplitObjectBackgroundParams {
+    /// Resolves the request into the shared config. Rejects non-finite values
+    /// up front so a bad slider cannot poison the vote.
+    fn resolve(self) -> Result<crate::reconstruction::object_split::ObjectSplitConfig> {
+        use crate::reconstruction::object_split::ObjectSplitConfig;
+        let mut config = ObjectSplitConfig::default();
+        let finite = |value: f64, name: &str| -> Result<f64> {
+            if value.is_finite() {
+                Ok(value)
+            } else {
+                Err(SplatError::Process(format!(
+                    "拆分参数 {name} 必须是有限数值"
+                )))
+            }
+        };
+        if let Some(value) = self.vote_threshold {
+            config.vote.vote_threshold = finite(value, "voteThreshold")?;
+        }
+        if let Some(value) = self.footprint_dilation_px {
+            config.vote.footprint_dilation_px = finite(value, "footprintDilationPx")?;
+        }
+        if let Some(value) = self.frame_fill_ratio {
+            config.vote.frame_fill_ratio = finite(value, "frameFillRatio")?;
+        }
+        if let Some(value) = self.depth_tolerance {
+            config.vote.depth_tolerance = finite(value, "depthTolerance")?;
+        }
+        if let Some(value) = self.eps {
+            config.cluster.eps = finite(value, "eps")?;
+        }
+        if let Some(value) = self.min_points {
+            config.cluster.min_points = value;
+        }
+        if let Some(value) = self.min_cluster_points {
+            config.filter.min_cluster_points = value;
+        }
+        if self.disable_max_distance_ratio == Some(true) {
+            config.filter.max_distance_ratio = None;
+        } else if let Some(value) = self.max_distance_ratio {
+            config.filter.max_distance_ratio = Some(finite(value, "maxDistanceRatio")?);
+        }
+        Ok(config)
+    }
+}
+
+/// Test-only handle on the private resolver (see `split_params_tests`).
+#[cfg(test)]
+impl SplitObjectBackgroundParams {
+    fn resolved_for_test(self) -> Result<crate::reconstruction::object_split::ObjectSplitConfig> {
+        self.resolve()
+    }
+}
+
+#[cfg(test)]
+mod split_params_tests {
+    use super::*;
+
+    #[test]
+    fn absent_params_reproduce_the_cli_defaults() {
+        let config = SplitObjectBackgroundParams::default()
+            .resolved_for_test()
+            .unwrap();
+        let defaults = crate::reconstruction::object_split::ObjectSplitConfig::default();
+        assert_eq!(config, defaults);
+        assert_eq!(config.vote.vote_threshold, 0.6);
+        assert_eq!((config.cluster.eps, config.cluster.min_points), (0.1, 10));
+        assert_eq!(config.filter.min_cluster_points, 30);
+        assert_eq!(config.filter.max_distance_ratio, None);
+    }
+
+    #[test]
+    fn explicit_params_override_only_the_named_fields() {
+        let config = SplitObjectBackgroundParams {
+            vote_threshold: Some(0.75),
+            eps: Some(0.2),
+            min_points: Some(5),
+            min_cluster_points: Some(50),
+            max_distance_ratio: Some(0.15),
+            ..SplitObjectBackgroundParams::default()
+        }
+        .resolved_for_test()
+        .unwrap();
+        assert_eq!(config.vote.vote_threshold, 0.75);
+        assert_eq!(config.vote.footprint_dilation_px, 2.0);
+        assert_eq!(config.cluster.eps, 0.2);
+        assert_eq!(config.cluster.min_points, 5);
+        assert_eq!(config.filter.min_cluster_points, 50);
+        assert_eq!(config.filter.max_distance_ratio, Some(0.15));
+    }
+
+    #[test]
+    fn disable_flag_clears_the_distance_gate() {
+        let config = SplitObjectBackgroundParams {
+            max_distance_ratio: Some(0.15),
+            disable_max_distance_ratio: Some(true),
+            ..SplitObjectBackgroundParams::default()
+        }
+        .resolved_for_test()
+        .unwrap();
+        assert_eq!(config.filter.max_distance_ratio, None);
+    }
+
+    #[test]
+    fn non_finite_values_are_rejected() {
+        let error = SplitObjectBackgroundParams {
+            vote_threshold: Some(f64::NAN),
+            ..SplitObjectBackgroundParams::default()
+        }
+        .resolved_for_test()
+        .unwrap_err();
+        assert!(error.to_string().contains("voteThreshold"));
+    }
+}
+
+/// Result of `split_object_background`, as sent to the frontend.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SplitObjectBackgroundResult {
+    pub project_id: Uuid,
+    pub splat_count: u64,
+    pub object_count: u64,
+    pub background_count: u64,
+    pub frame_count: u64,
+    pub mask_count: u64,
+    pub candidate_count: u64,
+    pub cluster_count: u64,
+    pub dropped_clusters: usize,
+    pub object_path: PathBuf,
+    pub background_path: PathBuf,
+    pub instance_mask_path: PathBuf,
+    pub instance_mask_sha256: String,
+    pub manifest_path: PathBuf,
+}
+
+/// Progress payload emitted as `gaussian-split-progress`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GaussianSplitProgress {
+    pub project_id: Uuid,
+    pub stage: &'static str,
+    pub frame_index: Option<u64>,
+    pub frame_count: u64,
+    pub progress: f64,
+}
+
+/// Back-projects the per-frame masks, votes every splat, clusters the
+/// candidates and publishes `object-01.ply` / `background.ply` plus
+/// `derived/instance.mask` (issue #21).
+///
+/// Shares the export mutex: a split writes `assets/`, so it must not interleave
+/// with a transformed-PLY or video export. `final.ply` is only ever read, so
+/// re-running is idempotent.
+#[tauri::command]
+pub async fn split_object_background(
+    app: tauri::AppHandle,
+    state: State<'_, PreviewController>,
+    project_id: String,
+    params: Option<SplitObjectBackgroundParams>,
+) -> Result<SplitObjectBackgroundResult> {
+    use crate::reconstruction::object_split::{
+        split_object_and_background, ObjectSplitInputs, ObjectSplitProgress,
+    };
+
+    let id = parse_project_id(&project_id)?;
+    let config = params.unwrap_or_default().resolve()?;
+    let _export_guard = state.export.lock().await;
+    let (root, _source, _metadata) = catalog::registered_final_ply_for_project(id).await?;
+    let inputs = ObjectSplitInputs::from_project_root(&root);
+    let emitter = app.clone();
+    let frame_count_store = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let frame_count = frame_count_store.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        split_object_and_background(
+            &inputs,
+            &config,
+            || Ok(()),
+            |event| {
+                let frames = frame_count.load(std::sync::atomic::Ordering::Relaxed);
+                let payload = ObjectSplitProgress::from_event(&event, frames);
+                let frames = payload.frame_count.max(frames);
+                frame_count.store(frames, std::sync::atomic::Ordering::Relaxed);
+                let _ = emitter.emit(
+                    "gaussian-split-progress",
+                    GaussianSplitProgress {
+                        project_id: id,
+                        stage: payload.stage,
+                        frame_index: payload.frame_index,
+                        frame_count: frames,
+                        progress: payload.progress,
+                    },
+                );
+            },
+        )
+    })
+    .await
+    .map_err(|error| SplatError::Process(format!("物体/背景拆分线程失败：{error}")))??;
+
+    Ok(SplitObjectBackgroundResult {
+        project_id: id,
+        splat_count: outcome.splat_count,
+        object_count: outcome.assets.object.splat_count,
+        background_count: outcome.assets.background.splat_count,
+        frame_count: outcome.frame_count as u64,
+        mask_count: outcome.mask_count,
+        candidate_count: outcome.candidate_count,
+        cluster_count: outcome.filter.clusters.len() as u64,
+        dropped_clusters: outcome.filter.dropped_clusters,
+        object_path: outcome.assets.object_path.clone(),
+        background_path: outcome.assets.background_path.clone(),
+        instance_mask_path: outcome.instance_mask_path.clone(),
+        instance_mask_sha256: outcome.instance_mask_sha256.clone(),
+        manifest_path: outcome.assets.manifest_path.clone(),
+    })
+}
+
 /// Lists the project's preview assets (final.ply plus split object/background
 /// subsets when present) as hard-linked session copies for the asset protocol.
 #[tauri::command]

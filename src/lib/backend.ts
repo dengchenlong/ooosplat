@@ -4,7 +4,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { confirm, open, save } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import type { AppRuntimeStatus, AppSettings, ColmapAccelerationStatus, EngineStatus, GaussianCrop, GaussianEditSaveSession, GaussianEditState, GaussianExportProgress, GaussianExportResult, GaussianImportProbe, GaussianImportSelection, GaussianImportSession, GaussianPreviewDescriptor, GaussianTransform, GaussianVideoExportResult, GaussianVideoExportSession, InputType, PipelineEvent, PipelineResult, ProbeAndPlan, ProjectAssetDescriptor, ProjectOverview, ProjectSummary, ProjectTaskDetail, Quality, ReshootInputInfo, ReshootSourceInfo, RuntimeEstimate } from "../types/pipeline";
+import type { AppRuntimeStatus, AppSettings, ColmapAccelerationStatus, EngineStatus, GaussianCrop, GaussianEditSaveSession, GaussianEditState, GaussianExportProgress, GaussianExportResult, GaussianImportProbe, GaussianImportSelection, GaussianImportSession, GaussianPreviewDescriptor, GaussianSplitProgress, GaussianTransform, GaussianVideoExportResult, GaussianVideoExportSession, InputType, PipelineEvent, PipelineResult, ProbeAndPlan, ProjectAssetDescriptor, ProjectOverview, ProjectSummary, ProjectTaskDetail, Quality, ReshootInputInfo, ReshootSourceInfo, RuntimeEstimate, SplitObjectBackgroundParams, SplitObjectBackgroundResult } from "../types/pipeline";
 import type { TelemetryPreferences } from "../types/telemetry";
 import type { ErrorReportDraft, ErrorReportReceipt } from "../types/diagnostics";
 import { getCurrentLocale, translate } from "../i18n";
@@ -180,6 +180,11 @@ export async function listProjectAssets(projectId: string): Promise<Array<Projec
     assetUrl: previewAssetUrl(convertFileSrc(asset.path), "assetSession", crypto.randomUUID()),
   }));
 }
+/** Runs the B3 mask back-projection split and publishes object/background assets (issue #21). */
+export async function splitObjectBackground(projectId: string, params?: SplitObjectBackgroundParams): Promise<SplitObjectBackgroundResult> {
+  return invoke<SplitObjectBackgroundResult>("split_object_background", { projectId, params });
+}
+export async function onGaussianSplitProgress(handler: (event: GaussianSplitProgress) => void): Promise<UnlistenFn> { return listen<GaussianSplitProgress>("gaussian-split-progress", ({ payload }) => handler(payload)); }
 export async function readGaussianPreviewChunk(readToken: string, offset: number, length: number): Promise<ArrayBuffer | Uint8Array> {
   return invoke("read_gaussian_preview_chunk", undefined, { headers: { "x-ooosplat-preview-token": readToken, "x-ooosplat-offset": String(offset), "x-ooosplat-length": String(length) } });
 }

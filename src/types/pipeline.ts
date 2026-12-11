@@ -384,3 +384,42 @@ export interface ProjectAssetDescriptor {
   fileSize: number;
   splatCount: number;
 }
+
+/** Optional overrides for the B3 object/background split (issue #21). */
+export interface SplitObjectBackgroundParams {
+  voteThreshold?: number;
+  footprintDilationPx?: number;
+  frameFillRatio?: number;
+  depthTolerance?: number;
+  eps?: number;
+  minPoints?: number;
+  minClusterPoints?: number;
+  maxDistanceRatio?: number;
+  disableMaxDistanceRatio?: boolean;
+}
+
+/** Result of `splitObjectBackground`. */
+export interface SplitObjectBackgroundResult {
+  projectId: string;
+  splatCount: number;
+  objectCount: number;
+  backgroundCount: number;
+  frameCount: number;
+  maskCount: number;
+  candidateCount: number;
+  clusterCount: number;
+  droppedClusters: number;
+  objectPath: string;
+  backgroundPath: string;
+  instanceMaskPath: string;
+  instanceMaskSha256: string;
+  manifestPath: string;
+}
+
+export interface GaussianSplitProgress {
+  projectId: string;
+  stage: "frames" | "voting" | "clustering" | "filtering" | "writing" | "done";
+  frameIndex: number | null;
+  frameCount: number;
+  progress: number;
+}

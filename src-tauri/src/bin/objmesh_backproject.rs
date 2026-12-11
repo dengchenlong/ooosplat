@@ -12,16 +12,17 @@
 //! `<project_root>/assets/object-01.ply` / `background.ply` and their
 //! `assets/manifest.json` entry (issue #11). Prints vote-ratio statistics and
 //! the per-cluster decisions for acceptance evidence.
+//!
+//! The flow itself lives in `reconstruction::object_split` so the Tauri
+//! `split_object_background` command (issue #21) runs exactly the same code.
 
 use std::path::PathBuf;
 
-use ooo_splat::reconstruction::backproject::{
-    filter_object_clusters, label_object_clusters, load_frame_views, vote_splats,
-    write_instance_mask, write_vote_dump, ClusterConfig, ClusterFilterConfig, ClusterFilterOutcome,
-    VoteConfig,
+use ooo_splat::reconstruction::assets::sha256_file;
+use ooo_splat::reconstruction::backproject::{write_vote_dump, ClusterFilterOutcome};
+use ooo_splat::reconstruction::object_split::{
+    split_object_and_background, ObjectSplitConfig, ObjectSplitEvent, ObjectSplitInputs,
 };
-use ooo_splat::reconstruction::ply::stream_splat_cores;
-use ooo_splat::reconstruction::splat_transform::export_instance_assets;
 
 const USAGE: &str = "usage: objmesh_backproject <project_root> <colmap_model_dir> <masks_dir> \
 [--min-cluster-points N] [--max-distance-ratio R|none] [--dump-votes PATH]";
@@ -36,100 +37,115 @@ fn main() {
     );
     let dump_votes = arguments.dump_votes;
 
-    let ply_path = project_root.join("final.ply");
-    println!("[1/4] pairing COLMAP model with masks from {masks_dir:?}");
-    let frames = load_frame_views(&model_dir, &masks_dir).expect("load frame views");
-    let png_count = std::fs::read_dir(&masks_dir)
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter(|e| e.path().extension().is_some_and(|ext| ext == "png"))
-                .count()
-        })
-        .unwrap_or(0);
+    let inputs = ObjectSplitInputs {
+        project_root: project_root.clone(),
+        model_dir: model_dir.clone(),
+        masks_dir: masks_dir.clone(),
+    };
+    let config = ObjectSplitConfig {
+        filter: filter_config,
+        ..ObjectSplitConfig::default()
+    };
+    // `final.ply` is read over again for the position stream; hash it before
+    // the split so the CLI can prove the source bytes never moved.
+    let final_ply = project_root.join("final.ply");
+    let final_ply_sha256_before = sha256_file(&final_ply).expect("hash final.ply");
+
+    let mut step = 0_u32;
+    let outcome = split_object_and_background(
+        &inputs,
+        &config,
+        || Ok(()),
+        |event| match event {
+            ObjectSplitEvent::FramesPaired { .. } => {
+                step += 1;
+                println!("[{step}/4] pairing COLMAP model with masks from {masks_dir:?}");
+            }
+            ObjectSplitEvent::VotingFrame { .. } => {
+                step += 1;
+                println!("[{step}/4] voting every splat against the per-frame masks");
+            }
+            ObjectSplitEvent::VoteFinished {
+                splat_count,
+                candidate_count,
+            } => println!(
+                "      splats: {}; candidates: {} ({:.2}%)",
+                splat_count,
+                candidate_count,
+                100.0 * candidate_count as f64 / splat_count as f64
+            ),
+            ObjectSplitEvent::CollectingPositions => {
+                step += 1;
+                println!(
+                "[{step}/4] collecting positions and clustering candidates (eps={}, min_points={})",
+                config.cluster.eps, config.cluster.min_points
+            );
+            }
+            ObjectSplitEvent::ClustersLabeled { cluster_count } => {
+                println!("      clusters: {cluster_count}");
+            }
+            ObjectSplitEvent::Filtering => println!(
+                "      filtering clusters (min_cluster_points={}, max_distance_ratio={})",
+                config.filter.min_cluster_points,
+                config
+                    .filter
+                    .max_distance_ratio
+                    .map_or_else(|| "none".to_string(), |ratio| format!("{ratio}"))
+            ),
+            ObjectSplitEvent::Filtered(filtered) => print_cluster_report(filtered),
+            ObjectSplitEvent::WritingAssets => {
+                step += 1;
+                println!("[{step}/4] writing instance.mask and splitting assets");
+            }
+            ObjectSplitEvent::AssetsSplit(info) => {
+                println!(
+                    "      object-{:02}.ply: {} splats; background.ply: {} splats; sum = {}",
+                    info.object_index,
+                    info.object.splat_count,
+                    info.background.splat_count,
+                    info.object.splat_count + info.background.splat_count,
+                );
+                println!("      manifest: {}", info.manifest_path.display());
+            }
+        },
+    )
+    .expect("split object/background");
+
     println!(
         "      paired frames: {} of {} masks",
-        frames.len(),
-        png_count
+        outcome.frame_count, outcome.mask_count
     );
-
-    println!("[2/4] voting every splat against the per-frame masks");
-    let outcome = vote_splats(&ply_path, &frames, &VoteConfig::default(), 4096).expect("vote");
-    let candidate_count = outcome.candidates.iter().filter(|c| **c).count();
-    println!(
-        "      splats: {}; candidates: {} ({:.2}%)",
-        outcome.splat_count,
-        candidate_count,
-        100.0 * candidate_count as f64 / outcome.splat_count as f64
-    );
-
-    println!("[3/4] collecting positions and clustering candidates (eps=0.1, min_points=10)");
-    let mut positions: Vec<[f64; 3]> = Vec::with_capacity(outcome.splat_count as usize);
-    stream_splat_cores(&ply_path, 4096, &mut |batch| {
-        positions.extend(batch.iter().map(|splat| splat.position));
-        Ok(())
-    })
-    .expect("stream positions");
-    assert_eq!(positions.len() as u64, outcome.splat_count);
-    let clusters = label_object_clusters(
-        &positions,
-        &outcome.candidates,
-        &ClusterConfig {
-            eps: 0.1,
-            min_points: 10,
-        },
-    );
-    println!("      clusters: {}", clusters.cluster_count);
-
-    println!(
-        "      filtering clusters (min_cluster_points={}, max_distance_ratio={})",
-        filter_config.min_cluster_points,
-        filter_config
-            .max_distance_ratio
-            .map_or_else(|| "none".to_string(), |ratio| format!("{ratio}"))
-    );
-    let filtered = filter_object_clusters(&positions, &clusters.labels, &filter_config)
-        .expect("filter clusters");
-    print_cluster_report(&filtered);
-    let labels = &filtered.labels;
-
-    println!("[4/4] writing instance.mask and splitting assets");
-    let object_count = write_instance_mask(
-        &project_root.join("derived").join("instance.mask"),
-        outcome.splat_count,
-        labels,
-    )
-    .expect("write instance mask");
-    let matched = positions.len();
-    let info = export_instance_assets(&project_root, || Ok(())).expect("export assets");
-    println!(
-        "      object-{:02}.ply: {} splats; background.ply: {} splats; sum = {} (final = {})",
-        info.object_index,
-        info.object.splat_count,
-        info.background.splat_count,
-        info.object.splat_count + info.background.splat_count,
-        outcome.splat_count
-    );
-    println!("      manifest: {}", info.manifest_path.display());
+    let final_ply_sha256_after = sha256_file(&final_ply).expect("hash final.ply");
     assert_eq!(
-        info.object.splat_count + info.background.splat_count,
+        final_ply_sha256_before, final_ply_sha256_after,
+        "final.ply bytes changed during the split"
+    );
+    assert_eq!(
+        outcome.assets.object.splat_count + outcome.assets.background.splat_count,
         outcome.splat_count,
         "split must be exhaustive"
     );
     assert_eq!(
-        object_count, info.object.splat_count,
+        outcome.object_count, outcome.assets.object.splat_count,
         "instance bitmap and object.ply must agree"
     );
 
     if let Some(path) = dump_votes {
-        write_vote_dump(&path, &positions[..matched], &outcome, labels).expect("write vote dump");
+        write_vote_dump(
+            &path,
+            &outcome.positions,
+            &outcome.vote,
+            &outcome.filter.labels,
+        )
+        .expect("write vote dump");
         println!("      vote dump: {}", path.display());
     }
 
+    let labels = &outcome.filter.labels;
     let mean = |select: &dyn Fn(usize) -> bool| -> (f64, usize) {
         let mut sum = 0.0_f64;
         let mut n = 0_usize;
-        for (index, ratio) in outcome.ratios.iter().enumerate() {
+        for (index, ratio) in outcome.vote.ratios.iter().enumerate() {
             if select(index) {
                 sum += *ratio as f64;
                 n += 1;
@@ -144,7 +160,7 @@ fn main() {
     let (object_mean, object_n) = mean(&|i| labels[i] != 0);
     let (background_mean, background_n) = mean(&|i| labels[i] == 0);
     let mut histogram = [0_usize; 11];
-    for ratio in &outcome.ratios {
+    for ratio in &outcome.vote.ratios {
         let bucket = (*ratio * 10.0).round().clamp(0.0, 10.0) as usize;
         histogram[bucket] += 1;
     }
@@ -165,13 +181,13 @@ struct Arguments {
     project_root: PathBuf,
     model_dir: PathBuf,
     masks_dir: PathBuf,
-    filter: ClusterFilterConfig,
+    filter: ooo_splat::reconstruction::backproject::ClusterFilterConfig,
     dump_votes: Option<PathBuf>,
 }
 
 fn parse_arguments() -> Arguments {
     let mut positional: Vec<PathBuf> = Vec::new();
-    let mut filter = ClusterFilterConfig::default();
+    let mut filter = ooo_splat::reconstruction::backproject::ClusterFilterConfig::default();
     let mut dump_votes = None;
     let mut args = std::env::args().skip(1);
     while let Some(argument) = args.next() {

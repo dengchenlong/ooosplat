@@ -484,6 +484,9 @@ fn build_depth_buffers(
 /// vote. Only the compact masks, the depth buffers and the per-splat vote
 /// vectors stay in memory, so multi-GB `final.ply` files never get
 /// materialised. `final.ply` is opened read-only.
+///
+/// Prefer [`vote_splats_reported`] when the caller needs progress; this
+/// wrapper keeps the CLI flow unchanged.
 pub fn vote_splats(
     ply_path: &Path,
     frames: &[FrameView],
@@ -508,44 +511,130 @@ pub fn vote_splats(
             let mut yes = 0_u32;
             let mut visible = 0_u32;
             for (frame, depth_buffer) in frames.iter().zip(&depth_buffers) {
-                let Some(pixel) = frame.projection.world_to_pixel(&frame.pose, splat.position)
-                else {
-                    continue;
-                };
-                let (width, height) = (
-                    f64::from(frame.mask.width()),
-                    f64::from(frame.mask.height()),
-                );
-                if pixel[0] < 0.0 || pixel[1] < 0.0 || pixel[0] >= width || pixel[1] >= height {
-                    continue;
-                }
-                let depth = frame.projection.depth(&frame.pose, splat.position);
-                if let Some(front_depth) = depth_buffer.front_depth(pixel[0], pixel[1]) {
-                    // Hidden behind a nearer splat: this frame cannot see the
-                    // splat, so it contributes neither a vote nor visibility.
-                    if depth > front_depth * (1.0 + config.depth_tolerance) {
-                        continue;
+                let (visible_here, yes_here) = vote_in_frame(splat, frame, depth_buffer, config);
+                if visible_here {
+                    visible += 1;
+                    if yes_here {
+                        yes += 1;
                     }
                 }
-                visible += 1;
-                let radius = frame.projection.footprint_radius_px(splat.scale, depth)
-                    + config.footprint_dilation_px;
-                if frame.mask.coverage_in_disk(pixel[0], pixel[1], radius)
-                    >= config.frame_fill_ratio
-                {
-                    yes += 1;
-                }
             }
-            let ratio = if visible == 0 {
-                0.0
-            } else {
-                yes as f32 / visible as f32
-            };
+            let ratio = ratio_of(visible, yes);
             outcome.push_splat(ratio, visible, yes, config);
         }
         Ok(())
     })?;
     outcome.splat_count = outcome.ratios.len() as u64;
+    Ok(outcome)
+}
+
+/// One splat's vote in one frame: `(visible, yes)`.
+///
+/// `visible` is false when the splat projects outside the image or is hidden
+/// behind a nearer splat in this frame's z-buffer; such a frame contributes to
+/// neither the numerator nor the denominator. `yes` reports whether the
+/// visible splat's footprint sits inside the object mask.
+fn vote_in_frame(
+    splat: &SplatCore,
+    frame: &FrameView,
+    depth_buffer: &DepthBuffer,
+    config: &VoteConfig,
+) -> (bool, bool) {
+    let Some(pixel) = frame.projection.world_to_pixel(&frame.pose, splat.position) else {
+        return (false, false);
+    };
+    let (width, height) = (
+        f64::from(frame.mask.width()),
+        f64::from(frame.mask.height()),
+    );
+    if pixel[0] < 0.0 || pixel[1] < 0.0 || pixel[0] >= width || pixel[1] >= height {
+        return (false, false);
+    }
+    let depth = frame.projection.depth(&frame.pose, splat.position);
+    if let Some(front_depth) = depth_buffer.front_depth(pixel[0], pixel[1]) {
+        // Hidden behind a nearer splat: this frame cannot see the splat, so
+        // it contributes neither a vote nor visibility.
+        if depth > front_depth * (1.0 + config.depth_tolerance) {
+            return (false, false);
+        }
+    }
+    let radius =
+        frame.projection.footprint_radius_px(splat.scale, depth) + config.footprint_dilation_px;
+    let yes = frame.mask.coverage_in_disk(pixel[0], pixel[1], radius) >= config.frame_fill_ratio;
+    (true, yes)
+}
+
+fn ratio_of(visible: u32, yes: u32) -> f32 {
+    if visible == 0 {
+        0.0
+    } else {
+        yes as f32 / visible as f32
+    }
+}
+
+/// [`vote_splats`] with per-frame progress reporting (issue #21).
+///
+/// The vote is reorganised frame-major — every frame streams the whole PLY
+/// once and accumulates that frame's `visible`/`yes` contributions — so the
+/// caller learns which frame finished and how far the vote has progressed.
+/// The per-splat result is identical to [`vote_splats`]: both use
+/// [`vote_in_frame`], and the vote counts are integers.
+pub fn vote_splats_reported(
+    ply_path: &Path,
+    frames: &[FrameView],
+    config: &VoteConfig,
+    batch_size: usize,
+    mut on_frame: impl FnMut(usize, &FrameView),
+) -> Result<VoteOutcome> {
+    if frames.is_empty() {
+        return Err(SplatError::Process(
+            "反投影投票需要至少一帧带 mask 的画面".into(),
+        ));
+    }
+    let layout = crate::reconstruction::ply::parse_gaussian_ply_layout(ply_path)?;
+    let total = usize::try_from(layout.splat_count)
+        .map_err(|_| SplatError::Process("splat 数量超出可处理范围".into()))?;
+    let depth_buffers = build_depth_buffers(ply_path, frames, batch_size)?;
+    let mut visible_totals = vec![0_u32; total];
+    let mut yes_totals = vec![0_u32; total];
+    for (frame_index, (frame, depth_buffer)) in frames.iter().zip(&depth_buffers).enumerate() {
+        let mut offset = 0_usize;
+        stream_splat_cores(ply_path, batch_size, &mut |batch| {
+            if offset + batch.len() > total {
+                return Err(SplatError::Process(
+                    "反投影投票读取的 splat 数量超过 PLY 头声明".into(),
+                ));
+            }
+            for (index, splat) in batch.iter().enumerate() {
+                let (visible, yes) = vote_in_frame(splat, frame, depth_buffer, config);
+                if visible {
+                    visible_totals[offset + index] += 1;
+                    if yes {
+                        yes_totals[offset + index] += 1;
+                    }
+                }
+            }
+            offset += batch.len();
+            Ok(())
+        })?;
+        if offset != total {
+            return Err(SplatError::Process(format!(
+                "反投影投票读取到 {offset} 个 splat，PLY 头声明 {total} 个"
+            )));
+        }
+        on_frame(frame_index, frame);
+    }
+    let mut outcome = VoteOutcome {
+        splat_count: total as u64,
+        ratios: Vec::with_capacity(total),
+        candidates: Vec::with_capacity(total),
+        visible: Vec::with_capacity(total),
+        yes: Vec::with_capacity(total),
+    };
+    for index in 0..total {
+        let (visible, yes) = (visible_totals[index], yes_totals[index]);
+        outcome.push_splat(ratio_of(visible, yes), visible, yes, config);
+    }
     Ok(outcome)
 }
 
@@ -1321,6 +1410,43 @@ mod tests {
         let ply = dir.path().join("cloud.ply");
         write_voting_fixture(&ply, &[(-0.2, 0.0, 10.0)]);
         assert!(vote_splats(&ply, &[], &VoteConfig::default(), 8).is_err());
+        assert!(vote_splats_reported(&ply, &[], &VoteConfig::default(), 8, |_, _| {}).is_err());
+    }
+
+    #[test]
+    fn reported_vote_matches_plain_vote_and_reports_every_frame_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let ply = dir.path().join("cloud.ply");
+        write_voting_fixture(
+            &ply,
+            &[
+                (-0.2, 0.0, 10.0),
+                (-0.2, 0.35, 10.0),
+                (-0.2, 0.0, 10.0),
+                (0.5, 0.0, 10.0),
+            ],
+        );
+        let mask = rect_mask(64, 48, 8, 16, 24, 32);
+        let frames = vec![
+            frame([0.0, 0.0, 0.0], &mask),
+            frame([0.0, 0.3, 0.0], &mask),
+            frame([0.0, 0.0, 0.0], &mask),
+            frame([0.5, 0.0, 0.0], &mask),
+            frame([0.0, 0.0, 0.0], &mask),
+        ];
+        let plain = vote_splats(&ply, &frames, &VoteConfig::default(), 3).unwrap();
+        let mut reported_frames = Vec::new();
+        let reported =
+            vote_splats_reported(&ply, &frames, &VoteConfig::default(), 3, |index, _| {
+                reported_frames.push(index)
+            })
+            .unwrap();
+        assert_eq!(reported_frames, vec![0, 1, 2, 3, 4]);
+        assert_eq!(reported.splat_count, plain.splat_count);
+        assert_eq!(reported.ratios, plain.ratios);
+        assert_eq!(reported.candidates, plain.candidates);
+        assert_eq!(reported.visible, plain.visible);
+        assert_eq!(reported.yes, plain.yes);
     }
 
     // ---- occlusion / visibility (issue #13) ------------------------------
