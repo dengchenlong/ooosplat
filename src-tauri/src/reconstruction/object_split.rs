@@ -624,7 +624,7 @@ mod tests {
     }
 
     /// Coerces a borrowed event into an owned test record.
-    pub(super) fn record(events: &mut Vec<TestEvent>, event: ObjectSplitEvent<'_>) {
+    fn record(events: &mut Vec<TestEvent>, event: ObjectSplitEvent<'_>) {
         match event {
             ObjectSplitEvent::VotingFrame { frame_index, .. } => {
                 events.push(TestEvent::VotingFrame { frame_index })
