@@ -25,6 +25,13 @@ path = "src/main.rs"
 name = "splatstudio"
 path = "src/bin/splatstudio.rs"
 
+# Acceptance CLI for the B3 object/background split (issue #21). It is not a
+# shipping entry point, but it must keep building: it is the reference the
+# in-app `split_object_background` command is verified against on P1/P2.
+[[bin]]
+name = "objmesh_backproject"
+path = "src/bin/objmesh_backproject.rs"
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
