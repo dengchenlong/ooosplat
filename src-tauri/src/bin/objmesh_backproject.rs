@@ -319,10 +319,7 @@ fn is_stage_start(event: &ObjectSplitEvent<'_>) -> bool {
     matches!(
         event,
         ObjectSplitEvent::FramesPaired { .. }
-            | ObjectSplitEvent::VotingFrame {
-                frame_index: 0,
-                ..
-            }
+            | ObjectSplitEvent::VotingFrame { frame_index: 0, .. }
             | ObjectSplitEvent::CollectingPositions
             | ObjectSplitEvent::WritingAssets
     )
