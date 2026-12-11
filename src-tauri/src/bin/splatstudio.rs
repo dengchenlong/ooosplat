@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand};
 use ooo_splat::{
     engines::{ffmpeg::extract_selected_frames, ffprobe::probe_video},
     error::{Result, SplatError},
-    pipeline::runner::{default_engine_paths, PipelineRunner},
+    pipeline::runner::{default_engine_paths, DualTrainingOptions, PipelineRunner},
     presets::Quality,
     process::ProcessManager,
     video::{analyze_image_sequence, create_image_plan, prepare_image_sequence},
@@ -61,6 +61,25 @@ enum Commands {
         output: PathBuf,
         #[arg(long, value_enum, default_value_t = Quality::Balanced)]
         quality: Quality,
+    },
+    /// Run route-A dual training (object + background) on a completed project.
+    ///
+    /// The CLI equivalent of the in-app split, for acceptance runs where
+    /// rebuilding COLMAP from scratch is not wanted.
+    DualTrain {
+        /// Project id (UUID) under the registered projects root.
+        project_id: uuid::Uuid,
+        /// Brush alpha mode for both sides: masked | transparent. Omit to
+        /// keep Brush's historical behaviour.
+        #[arg(long)]
+        alpha_mode: Option<String>,
+        /// Mask erosion applied while assembling the two datasets.
+        #[arg(long, default_value_t = 1)]
+        erode: u8,
+        #[arg(long)]
+        steps: Option<usize>,
+        #[arg(long)]
+        max_resolution: Option<u32>,
     },
     /// Run the end-to-end pipeline after all fixed engine CLIs are verified.
     Generate {
@@ -190,6 +209,37 @@ async fn execute(cli: Cli) -> Result<()> {
                     output.display()
                 );
             }
+        }
+        Commands::DualTrain {
+            project_id,
+            alpha_mode,
+            erode,
+            steps,
+            max_resolution,
+        } => {
+            let options = DualTrainingOptions {
+                alpha_mode: None,
+                erode_px: erode,
+                steps,
+                max_resolution,
+            }
+            .with_alpha_mode(alpha_mode.as_deref())?;
+            let runner = PipelineRunner::new(engines, |event| {
+                eprintln!(
+                    "{:>6.2}% {:?}: {}",
+                    event.progress, event.stage, event.message
+                );
+            });
+            let outcome = runner
+                .run_dual_training_on_project(project_id, options)
+                .await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "object": outcome.object,
+                    "background": outcome.background,
+                }))?
+            );
         }
         Commands::Generate {
             policy,

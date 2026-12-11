@@ -2395,6 +2395,61 @@ impl PipelineRunner {
         preset
     }
 
+    /// Runs route A (issue #19) against an already completed project.
+    ///
+    /// `generate` always creates a fresh project and would rebuild COLMAP from
+    /// scratch, so the only way to exercise dual training on an existing
+    /// capture — from the CLI today, from the app later — is this entry point.
+    /// It publishes `assets/object-01.ply` / `assets/background.ply` from the
+    /// project's own frames, sparse model and per-frame masks, and never
+    /// touches `final.ply`.
+    pub async fn run_dual_training_on_project(
+        &self,
+        project_id: uuid::Uuid,
+        options: DualTrainingOptions,
+    ) -> Result<super::brush_dual::DualTrainingOutcome> {
+        let acceleration = self.verify_pipeline_engines().await?;
+        self.events.acceleration(acceleration.clone());
+        let (project, metadata) = catalog::load_registered_project(project_id).await?;
+        if !catalog::project_is_durably_completed(&project, &metadata).await {
+            return Err(SplatError::Process(
+                "只有已完成的项目可以单独运行双训练".into(),
+            ));
+        }
+        let paths = ProjectPaths::existing(project_id, project.clone());
+        let project_manager = ProjectManager::with_root(
+            project
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| project.clone()),
+        );
+        let mut state = project_manager.read_state(&paths.state).await?;
+        let (model, _report) = best_sparse_model(&paths.frames, &paths.colmap.join("sparse"))
+            .await
+            .map_err(|error| SplatError::Process(format!("找不到可用的稀疏模型：{error}")))?;
+        state.stage = PipelineStage::DualTrain;
+        project_manager.write_state(&paths.state, &state).await?;
+        self.run_dual_train_stage(
+            &paths,
+            &mut state,
+            &project_manager,
+            &model,
+            &acceleration,
+            &options,
+        )
+        .await?;
+        state.stage = PipelineStage::Completed;
+        project_manager.write_state(&paths.state, &state).await?;
+        Ok(super::brush_dual::DualTrainingOutcome {
+            object: paths
+                .project
+                .join("work/dual/brush/dataset-object/object.ply.tmp"),
+            background: paths
+                .project
+                .join("work/dual/brush/dataset-background/background.ply.tmp"),
+        })
+    }
+
     pub async fn resume(&self, project_id: uuid::Uuid) -> Result<PipelineResult> {
         let acceleration = self.verify_pipeline_engines().await?;
         self.events.acceleration(acceleration.clone());
