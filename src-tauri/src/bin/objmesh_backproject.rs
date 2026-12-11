@@ -61,9 +61,22 @@ fn main() {
                 step += 1;
                 println!("[{step}/4] pairing COLMAP model with masks from {masks_dir:?}");
             }
-            ObjectSplitEvent::VotingFrame { .. } => {
-                step += 1;
-                println!("[{step}/4] voting every splat against the per-frame masks");
+            ObjectSplitEvent::VotingFrame {
+                frame_index,
+                frame_count,
+                ..
+            } => {
+                // Per-frame progress is a carrier, not a stage: the stage
+                // header is printed once and the same line is redrawn. Bumping
+                // `step` here used to print `[2/4]`, `[3/4]`, ... `[153/4]`.
+                if is_stage_start(&event) {
+                    step += 1;
+                    println!("[{step}/4] voting every splat against the per-frame masks");
+                }
+                print!("\r      frame {}/{}", frame_index + 1, frame_count);
+                if frame_index + 1 == frame_count {
+                    println!();
+                }
             }
             ObjectSplitEvent::VoteFinished {
                 splat_count,
@@ -295,5 +308,61 @@ fn print_cluster_report(filtered: &ClusterFilterOutcome) {
             "      largest dropped cluster: label {} with {} splats (dist {:.3}, ratio {:.4})",
             cluster.label, cluster.points, cluster.distance_to_main, cluster.distance_ratio
         );
+    }
+}
+
+/// Whether an event starts a new `[n/4]` stage rather than carrying per-frame
+/// progress. Only the first voting frame opens the voting stage; the rest just
+/// redraw the frame counter (issue #21 follow-up: the counter used to be
+/// advanced per frame, printing `[2/4]` through `[153/4]`).
+fn is_stage_start(event: &ObjectSplitEvent<'_>) -> bool {
+    matches!(
+        event,
+        ObjectSplitEvent::FramesPaired { .. }
+            | ObjectSplitEvent::VotingFrame {
+                frame_index: 0,
+                ..
+            }
+            | ObjectSplitEvent::CollectingPositions
+            | ObjectSplitEvent::WritingAssets
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn voting(frame_index: u64, frame_count: u64) -> ObjectSplitEvent<'static> {
+        ObjectSplitEvent::VotingFrame {
+            frame_index,
+            frame_count,
+            frame_name: "frame_000001",
+        }
+    }
+
+    #[test]
+    fn per_frame_voting_events_do_not_advance_the_stage_counter() {
+        assert!(is_stage_start(&voting(0, 153)));
+        for index in 1..153 {
+            assert!(
+                !is_stage_start(&voting(index, 153)),
+                "frame {index} must not start a stage"
+            );
+        }
+    }
+
+    #[test]
+    fn the_four_real_stages_are_counted_once_each() {
+        let events = [
+            ObjectSplitEvent::FramesPaired {
+                frame_count: 153,
+                mask_count: 153,
+            },
+            voting(0, 153),
+            ObjectSplitEvent::CollectingPositions,
+            ObjectSplitEvent::WritingAssets,
+        ];
+        let steps: u32 = events.iter().map(|e| u32::from(is_stage_start(e))).sum();
+        assert_eq!(steps, 4, "the CLI prints [n/4], so exactly four stages");
     }
 }
