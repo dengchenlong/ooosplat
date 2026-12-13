@@ -225,7 +225,7 @@ async fn cull_points_for_dataset(
     let masks_dir = masks_dir.to_path_buf();
     let scratch = sparse.join(".cull");
     let destination = sparse.join("points3D.bin");
-    let (points3D_object, points3D_background) = (
+    let (object_subset, background_subset) = (
         scratch.join("points3D-object.bin"),
         scratch.join("points3D-background.bin"),
     );
@@ -234,8 +234,8 @@ async fn cull_points_for_dataset(
         let summary =
             point_cull::cull_points(&model, &masks_dir, &scratch, PointCullConfig::default())?;
         let chosen = match polarity {
-            MaskPolarity::KeepObject => &points3D_object,
-            MaskPolarity::KeepBackground => &points3D_background,
+            MaskPolarity::KeepObject => &object_subset,
+            MaskPolarity::KeepBackground => &background_subset,
         };
         std::fs::rename(chosen, &destination)?;
         std::fs::remove_dir_all(&scratch)?;
