@@ -596,17 +596,23 @@ pub struct DualTrainingOptions {
     pub steps: Option<usize>,
     /// Working resolution per side. `None` derives it from the quality preset.
     pub max_resolution: Option<u32>,
+    /// Split `sparse/0/points3D.bin` by the masks before training (issue #19).
+    /// On by default: without it the background side starts from a cloud that
+    /// still contains the object. `false` reproduces the 2026-11-24 baseline.
+    pub cull_points: bool,
 }
 
 impl DualTrainingOptions {
     /// Route A defaults: no alpha override (byte-identical to issue #9), the
-    /// acceptance runs' 1px mask erosion, and the quality preset's step count.
+    /// acceptance runs' 1px mask erosion, the quality preset's step count, and
+    /// the issue #19 point-cloud cull enabled.
     pub fn new() -> Self {
         Self {
             alpha_mode: None,
             erode_px: 1,
             steps: None,
             max_resolution: None,
+            cull_points: true,
         }
     }
 
@@ -2107,9 +2113,15 @@ impl PipelineRunner {
             (_, (None, None)) => false,
             (requested, recorded) => requested == recorded,
         };
+        // The point-cloud cull (issue #19) is part of the recipe: a checkpoint
+        // that never recorded it was trained from the whole cloud, so reusing
+        // it for a culling request would silently keep the residue the request
+        // exists to remove.
+        let cull_matches = state.dual_train.cull_points == Some(options.cull_points);
         if state.dual_train.object_complete
             && state.dual_train.background_complete
             && recipe_matches
+            && cull_matches
         {
             self.events.stage(
                 PipelineStage::DualTrain,
@@ -2118,7 +2130,7 @@ impl PipelineRunner {
             );
             return Ok(());
         }
-        if !recipe_matches
+        if (!recipe_matches || !cull_matches)
             && (state.dual_train.object_complete || state.dual_train.background_complete)
         {
             self.events.stage(
@@ -2149,7 +2161,10 @@ impl PipelineRunner {
         // Re-assemble from scratch: a resumed run must not copy over frames and
         // masks left by the previous attempt (Windows can hold those handles).
         reset_directory(&dataset_root).await?;
-        let specs = super::brush_datasets::dual_dataset_specs(options.erode_px);
+        let specs = super::brush_datasets::dual_dataset_specs_with_culling(
+            options.erode_px,
+            options.cull_points,
+        );
         let datasets = super::brush_datasets::prepare_datasets(
             &dataset_root,
             &paths.frames,
@@ -2171,6 +2186,7 @@ impl PipelineRunner {
             state.dual_train.alpha_mode = options.alpha_mode.map(str::to_owned);
         }
         state.dual_train.erode_px = options.erode_px;
+        state.dual_train.cull_points = Some(options.cull_points);
         state.dual_train.steps = Some(preset.total_steps);
         state.dual_train.max_resolution = Some(preset.max_resolution);
         // Brush takes `Option<&'static str>`; map the persisted spelling back
@@ -6974,6 +6990,7 @@ pub fn default_engine_paths(engine_root: Option<PathBuf>) -> EnginePaths {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     /// Minimal Gaussian PLY the route-A publish path accepts.
     fn gaussian_ply_bytes(splats: usize) -> Vec<u8> {
@@ -7048,14 +7065,47 @@ mod tests {
             .await
             .unwrap();
         if with_masks {
-            let mask = image::GrayImage::from_pixel(4, 4, image::Luma([255]));
+            // 64x48 to match the model's camera, so the cull can sample it.
+            let mask = image::GrayImage::from_pixel(64, 48, image::Luma([255]));
             mask.save(paths.masks.join("frame_000001.png")).unwrap();
         }
         let model = paths.colmap.join("sparse").join("0").join("real").join("0");
         tokio::fs::create_dir_all(&model).await.unwrap();
-        for name in ["cameras.bin", "images.bin", "points3D.bin"] {
-            tokio::fs::write(model.join(name), b"stub").await.unwrap();
+        // The default recipe now culls the point cloud (#19), which parses the
+        // model, so this fixture is a real (if tiny) one-camera, one-frame,
+        // one-point COLMAP model rather than a stub.
+        let mut cameras = std::fs::File::create(model.join("cameras.bin")).unwrap();
+        cameras.write_all(&1_u64.to_le_bytes()).unwrap();
+        cameras.write_all(&7_u32.to_le_bytes()).unwrap();
+        cameras.write_all(&2_i32.to_le_bytes()).unwrap();
+        cameras.write_all(&64_u64.to_le_bytes()).unwrap();
+        cameras.write_all(&48_u64.to_le_bytes()).unwrap();
+        for value in [800.0_f64, 32.0, 24.0, 0.0] {
+            cameras.write_all(&value.to_le_bytes()).unwrap();
         }
+        drop(cameras);
+        let mut images = std::fs::File::create(model.join("images.bin")).unwrap();
+        images.write_all(&1_u64.to_le_bytes()).unwrap();
+        images.write_all(&1_u32.to_le_bytes()).unwrap();
+        for value in [1.0_f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] {
+            images.write_all(&value.to_le_bytes()).unwrap();
+        }
+        images.write_all(&7_u32.to_le_bytes()).unwrap();
+        images.write_all(b"frame_000001.jpg\0").unwrap();
+        images.write_all(&0_u64.to_le_bytes()).unwrap();
+        drop(images);
+        let mut points = std::fs::File::create(model.join("points3D.bin")).unwrap();
+        points.write_all(&1_u64.to_le_bytes()).unwrap();
+        points.write_all(&10_u64.to_le_bytes()).unwrap();
+        for value in [0.0_f64, 0.0, 5.0] {
+            points.write_all(&value.to_le_bytes()).unwrap();
+        }
+        points.write_all(&[9, 8, 7]).unwrap();
+        points.write_all(&0.5_f64.to_le_bytes()).unwrap();
+        points.write_all(&1_u64.to_le_bytes()).unwrap();
+        points.write_all(&1_i32.to_le_bytes()).unwrap();
+        points.write_all(&0_i32.to_le_bytes()).unwrap();
+        drop(points);
         // `publish_trained_ply` hashes final.ply for the manifest source block.
         tokio::fs::write(paths.project.join("final.ply"), gaussian_ply_bytes(2))
             .await
@@ -7364,6 +7414,152 @@ mod tests {
         assert!(calls.lock().unwrap().is_empty());
         assert!(!state.dual_train.object_complete);
         assert!(!state.dual_train.background_complete);
+    }
+
+    #[tokio::test]
+    async fn dual_train_reuses_a_checkpoint_only_when_the_recorded_cull_setting_matches() {
+        // Route A's point-cloud cull (issue #19) is part of the recipe: an old
+        // checkpoint (no recorded flag) or the wrong flag must retrain, and a
+        // matching flag must reuse.
+        let tmp = tempfile::tempdir().unwrap();
+        let (paths, project_manager) = dual_project(tmp.path(), true).await;
+        let (calls, runner_impl) = recording_dual_runner();
+        let runner =
+            PipelineRunner::new(EnginePaths::from_root(tmp.path().join("engines")), |_| {})
+                .with_dual_job_runner(runner_impl);
+        let model = paths.colmap.join("sparse").join("0").join("real").join("0");
+
+        let mut legacy = PipelineStateFile::created(Quality::Balanced);
+        legacy.dual_train.object_complete = true;
+        legacy.dual_train.background_complete = true;
+        legacy.dual_train.steps = Some(5);
+        legacy.dual_train.max_resolution = Some(64);
+        legacy.dual_train.cull_points = None;
+        let options = DualTrainingOptions {
+            cull_points: true,
+            steps: Some(5),
+            max_resolution: Some(64),
+            ..DualTrainingOptions::new()
+        };
+        runner
+            .run_dual_train_stage(
+                &paths,
+                &mut legacy,
+                &project_manager,
+                &model,
+                &cpu_acceleration(),
+                &options,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![
+                (SidePolarity::Object, None),
+                (SidePolarity::Background, None)
+            ],
+            "an unrecorded cull flag must not swallow a culling request"
+        );
+        assert_eq!(legacy.dual_train.cull_points, Some(true));
+
+        // Recorded true with the same recipe: reuse with no training.
+        calls.lock().unwrap().clear();
+        runner
+            .run_dual_train_stage(
+                &paths,
+                &mut legacy,
+                &project_manager,
+                &model,
+                &cpu_acceleration(),
+                &options,
+            )
+            .await
+            .unwrap();
+        assert!(calls.lock().unwrap().is_empty());
+
+        // Recorded true, caller asks for false: retrain and update the flag.
+        calls.lock().unwrap().clear();
+        let unculled = DualTrainingOptions {
+            cull_points: false,
+            steps: Some(5),
+            max_resolution: Some(64),
+            ..DualTrainingOptions::new()
+        };
+        runner
+            .run_dual_train_stage(
+                &paths,
+                &mut legacy,
+                &project_manager,
+                &model,
+                &cpu_acceleration(),
+                &unculled,
+            )
+            .await
+            .unwrap();
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        assert_eq!(legacy.dual_train.cull_points, Some(false));
+
+        // Recorded false, caller asks for false: reuse.
+        calls.lock().unwrap().clear();
+        runner
+            .run_dual_train_stage(
+                &paths,
+                &mut legacy,
+                &project_manager,
+                &model,
+                &cpu_acceleration(),
+                &unculled,
+            )
+            .await
+            .unwrap();
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dual_train_stage_culls_the_point_cloud_by_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (paths, project_manager) = dual_project(tmp.path(), true).await;
+        let (calls, runner_impl) = recording_dual_runner();
+        let runner =
+            PipelineRunner::new(EnginePaths::from_root(tmp.path().join("engines")), |_| {})
+                .with_dual_job_runner(runner_impl);
+        let model = paths.colmap.join("sparse").join("0").join("real").join("0");
+        let mut state = PipelineStateFile::created(Quality::Balanced);
+        let options = DualTrainingOptions {
+            steps: Some(3),
+            max_resolution: Some(32),
+            ..DualTrainingOptions::new()
+        };
+        assert!(options.cull_points);
+
+        runner
+            .run_dual_train_stage(
+                &paths,
+                &mut state,
+                &project_manager,
+                &model,
+                &cpu_acceleration(),
+                &options,
+            )
+            .await
+            .unwrap();
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        assert_eq!(state.dual_train.cull_points, Some(true));
+
+        let dataset_root = paths.work.join("dual").join("datasets");
+        for side in ["dataset-object", "dataset-background"] {
+            let points =
+                std::fs::read(dataset_root.join(side).join("sparse/0/points3D.bin")).unwrap();
+            // One point, all-white mask: it is an object point, so the object
+            // side keeps it and the background side gets an empty cloud. The
+            // object subset is byte-identical to the source; only the
+            // background side's count differs, which is the cull's evidence.
+            let count = u64::from_le_bytes(points[..8].try_into().unwrap());
+            match side {
+                "dataset-object" => assert_eq!(count, 1),
+                _ => assert_eq!(count, 0),
+            }
+        }
     }
 
     #[test]

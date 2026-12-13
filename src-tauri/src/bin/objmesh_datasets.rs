@@ -2,13 +2,17 @@
 //!
 //! Usage:
 //!   objmesh_datasets <project_root> <colmap_model_dir> <masks_dir>
-//!       [--out DIR] [--erode N] [--object-name NAME] [--background-name NAME]
+//!       [--out DIR] [--erode N] [--no-cull-points]
+//!       [--object-name NAME] [--background-name NAME]
 //!
 //! Builds `<out>/dataset-object` (white = object) and `<out>/dataset-background`
 //! (white = everything else) from the extracted frames of `<project_root>` and
 //! the per-frame SAM2 masks in `<masks_dir>`. `<out>` defaults to
-//! `<project_root>/work/brush`. Prints the assembled layout plus per-frame mask
-//! coverage for both sides, which is what the acceptance evidence uses.
+//! `<project_root>/work/brush`. By default `sparse/0/points3D.bin` is split by
+//! the same masks (issue #19); `--no-cull-points` copies the whole cloud on
+//! both sides, reproducing the 2026-11-24 baseline. Prints the assembled layout
+//! plus per-frame mask coverage and both sides' point counts, which is what the
+//! acceptance evidence uses.
 
 use std::path::{Path, PathBuf};
 
@@ -17,7 +21,7 @@ use ooo_splat::pipeline::brush_datasets::{
 };
 
 const USAGE: &str = "usage: objmesh_datasets <project_root> <colmap_model_dir> <masks_dir> \
-[--out DIR] [--erode N] [--object-name NAME] [--background-name NAME]";
+[--out DIR] [--erode N] [--no-cull-points] [--object-name NAME] [--background-name NAME]";
 
 struct Arguments {
     project_root: PathBuf,
@@ -25,6 +29,7 @@ struct Arguments {
     masks_dir: PathBuf,
     out: Option<PathBuf>,
     erode_px: u8,
+    cull_points: bool,
     object_name: String,
     background_name: String,
 }
@@ -47,15 +52,17 @@ fn main() {
         arguments.masks_dir.display()
     );
     let specs = [
-        DatasetSpec::masked(
+        DatasetSpec::masked_culling(
             arguments.object_name.clone(),
             MaskPolarity::KeepObject,
             arguments.erode_px,
+            arguments.cull_points,
         ),
-        DatasetSpec::masked(
+        DatasetSpec::masked_culling(
             arguments.background_name.clone(),
             MaskPolarity::KeepBackground,
             arguments.erode_px,
+            arguments.cull_points,
         ),
     ];
     print_mask_coverage(&arguments.masks_dir, arguments.erode_px);
@@ -94,12 +101,27 @@ fn main() {
             if sparse { "ok" } else { "MISSING" },
             dataset.display()
         );
+        // Report what the initial cloud holds on this side, which is the #19
+        // evidence: object + background must partition the source.
+        match point_count(&dataset.join("sparse/0/points3D.bin")) {
+            Ok(count) => println!("      {}: points3D={count}", spec.name),
+            Err(error) => {
+                eprintln!("cannot read points3D.bin for {}: {error}", spec.name);
+                std::process::exit(1);
+            }
+        }
         if images != masks || !sparse {
             eprintln!("dataset {} is not usable by Brush", spec.name);
             std::process::exit(1);
         }
     }
     println!("done");
+}
+
+fn point_count(path: &Path) -> std::io::Result<u64> {
+    let mut header = [0_u8; 8];
+    std::io::Read::read_exact(&mut std::fs::File::open(path)?, &mut header)?;
+    Ok(u64::from_le_bytes(header))
 }
 
 fn print_mask_coverage(masks_dir: &Path, erode_px: u8) {
@@ -116,10 +138,12 @@ fn print_mask_coverage(masks_dir: &Path, erode_px: u8) {
     let object_spec = MaskSpec {
         polarity: MaskPolarity::KeepObject,
         erode_px,
+        cull_points: false,
     };
     let background_spec = MaskSpec {
         polarity: MaskPolarity::KeepBackground,
         erode_px,
+        cull_points: false,
     };
     let mut object_kept = 0_u64;
     let mut background_kept = 0_u64;
@@ -160,6 +184,7 @@ fn parse_arguments() -> Arguments {
     let mut positional: Vec<PathBuf> = Vec::new();
     let mut out = None;
     let mut erode_px = 1_u8;
+    let mut cull_points = true;
     let mut object_name = "dataset-object".to_string();
     let mut background_name = "dataset-background".to_string();
     while let Some(argument) = args.next() {
@@ -174,6 +199,7 @@ fn parse_arguments() -> Arguments {
                         std::process::exit(2);
                     })
             }
+            "--no-cull-points" => cull_points = false,
             "--object-name" => {
                 object_name = args.next().unwrap_or_else(|| {
                     eprintln!("--object-name needs a value");
@@ -210,6 +236,7 @@ fn parse_arguments() -> Arguments {
         masks_dir,
         out,
         erode_px,
+        cull_points,
         object_name,
         background_name,
     }

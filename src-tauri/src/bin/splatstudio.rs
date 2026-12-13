@@ -76,6 +76,11 @@ enum Commands {
         /// Mask erosion applied while assembling the two datasets.
         #[arg(long, default_value_t = 1)]
         erode: u8,
+        /// Copy the whole `points3D.bin` on both sides instead of splitting it
+        /// by the masks. Reproduces the 2026-11-24 baseline (issue #19); culling
+        /// is on by default.
+        #[arg(long)]
+        no_cull_points: bool,
         #[arg(long)]
         steps: Option<usize>,
         #[arg(long)]
@@ -214,6 +219,7 @@ async fn execute(cli: Cli) -> Result<()> {
             project_id,
             alpha_mode,
             erode,
+            no_cull_points,
             steps,
             max_resolution,
         } => {
@@ -222,6 +228,7 @@ async fn execute(cli: Cli) -> Result<()> {
                 erode_px: erode,
                 steps,
                 max_resolution,
+                cull_points: !no_cull_points,
             }
             .with_alpha_mode(alpha_mode.as_deref())?;
             let runner = PipelineRunner::new(engines, |event| {

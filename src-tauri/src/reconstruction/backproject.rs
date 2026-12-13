@@ -213,6 +213,27 @@ impl ObjectMask {
         self.height
     }
 
+    /// True when any pixel within `radius` of `(x, y)` is set. The square is
+    /// clamped to the image bounds. Callers use radius 1 to tolerate a 1 px
+    /// projection error when sampling a sidecar mask.
+    pub fn any_set_within(&self, x: i64, y: i64, radius: i64) -> bool {
+        let x0 = (x - radius).max(0);
+        let y0 = (y - radius).max(0);
+        let x1 = (x + radius).min(i64::from(self.width) - 1);
+        let y1 = (y + radius).min(i64::from(self.height) - 1);
+        if x0 > x1 || y0 > y1 {
+            return false;
+        }
+        for row in y0..=y1 {
+            for column in x0..=x1 {
+                if self.covers(column as f64, row as f64) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn covers(&self, x: f64, y: f64) -> bool {
         if x < 0.0 || y < 0.0 || x >= f64::from(self.width) || y >= f64::from(self.height) {
             return false;

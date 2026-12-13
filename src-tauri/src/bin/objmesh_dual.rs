@@ -13,6 +13,10 @@
 //!     [--alpha-mode masked|transparent] \
 //!     <dataset-object> <dataset-background>
 //! ```
+//!
+//! This binary trains already-assembled datasets; `--no-cull-points` lives on
+//! `objmesh_datasets` (which does the assembly) and on `splatstudio dual-train`
+//! (which runs the pipeline end to end).
 
 use std::path::PathBuf;
 

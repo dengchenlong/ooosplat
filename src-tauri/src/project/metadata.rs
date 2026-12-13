@@ -496,6 +496,12 @@ pub struct DualTrainCheckpoint {
     pub steps: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_resolution: Option<u32>,
+    /// Whether the datasets were assembled with the issue #19 point-cloud
+    /// cull. `None` means the checkpoint predates the field: a checkpoint whose
+    /// completed sides were trained from the whole cloud must not be reused by
+    /// a caller that now asks for culling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cull_points: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
