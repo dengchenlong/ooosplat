@@ -120,6 +120,8 @@ pub fn sanitize(text: &str, private: &[String]) -> String {
                 "serial",
                 "uuid",
                 "luid",
+                "registryid",
+                "registry_id",
                 "install_id",
                 "installid",
             ]
@@ -171,6 +173,25 @@ pub fn sanitize(text: &str, private: &[String]) -> String {
 pub(super) fn report_text(text: &str, private: &[String]) -> String {
     let mut output = String::new();
     for line in text.lines() {
+        let lower = line.to_ascii_lowercase();
+        if [
+            "adapterinfo {",
+            "adapterqualified",
+            "backendverified",
+            "pcibusid",
+            "pci_bus_id",
+            "bindingevidence",
+            "adapterluid",
+            "registryid",
+            "registry_id",
+            "deviceuuid",
+            "webgpubinding",
+        ]
+        .iter()
+        .any(|key| lower.contains(key))
+        {
+            continue;
+        }
         let json = line.find('{').and_then(|i| {
             let raw = &line[i..];
             (raw.contains("\"event\"") && raw.len() <= 16 * 1024)
@@ -255,6 +276,20 @@ pub fn bounded(text: &str, bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_metal_receipts_and_bare_registry_ids_remain_local() {
+        for label in [
+            "adapterRegistryId",
+            "registryId",
+            "registry_id",
+            "registryID",
+        ] {
+            let line = format!("{label}\":987654321,");
+            assert_eq!(report_text(&line, &[]), "");
+            assert!(!sanitize(&line, &[]).contains("987654321"));
+        }
+    }
 
     #[test]
     fn report_omits_worker_identifiers_and_progress_but_keeps_the_actual_os_error() {

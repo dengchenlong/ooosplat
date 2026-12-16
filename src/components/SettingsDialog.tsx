@@ -5,6 +5,7 @@ import type { TelemetryPreferences } from "../types/telemetry";
 import { PrivacySettingsPanel } from "./TelemetryPreferences";
 
 import { McpSettingsPanel } from "./McpSettingsPanel";
+import { AppleSiliconDevice, deviceSelection, usesAppleSiliconPanel } from "./GenerationHardwarePanel";
 import { getGpuSettings, setGpuSettings } from "../lib/backend";
 import type { HardwareSettingsView } from "../types/pipeline";
 import { THEME_MODES, type AppearanceControl } from "../app/appearance";
@@ -28,6 +29,7 @@ export function SettingsDialog({ appearance, preferences, telemetryBusy, showRun
   const [hardware, setHardware] = useState<HardwareSettingsView | null>(null);
   const [hardwareBusy, setHardwareBusy] = useState(false);
   const [hardwareError, setHardwareError] = useState<string | null>(null);
+  const applePanel = usesAppleSiliconPanel(hardware);
   const tabs = useRef<Array<HTMLButtonElement | null>>([]);
 
   useEffect(() => {
@@ -40,10 +42,10 @@ export function SettingsDialog({ appearance, preferences, telemetryBusy, showRun
   }, [onClose]);
 
   useEffect(() => {
-    if (section !== "hardware" || hardware || hardwareBusy) return;
+    if (section !== "hardware" || hardware || hardwareBusy || hardwareError !== null) return;
     setHardwareBusy(true);
     void getGpuSettings(true).then(setHardware).catch(error => setHardwareError(String(error))).finally(() => setHardwareBusy(false));
-  }, [hardware, hardwareBusy, section]);
+  }, [hardware, hardwareBusy, hardwareError, section]);
 
   const saveHardware = async (next: HardwareSettingsView["settings"]) => {
     setHardwareBusy(true); setHardwareError(null);
@@ -112,19 +114,23 @@ export function SettingsDialog({ appearance, preferences, telemetryBusy, showRun
             {updatePanel}
           </section>}
           {section === "hardware" && <section id="settings-panel-hardware" role="tabpanel" aria-labelledby="settings-tab-hardware">
-            <div className="settings-section-heading"><h3>{t("settings.hardware")}</h3><p>{t("settings.hardwareHint")}</p></div>
-            {hardware ? <>
+            <div className="settings-section-heading"><h3>{t("settings.hardware")}</h3>{hardware && !applePanel && <p>{t("settings.hardwareHint")}</p>}</div>
+            {hardware && applePanel ? <AppleSiliconDevice hardware={hardware} settings disabled={hardwareBusy}
+              onRefresh={() => { setHardwareError(null); setHardware(null); }}
+              onSelect={defaultGpu => void saveHardware({ ...hardware.settings, defaultGpu })} /> : hardware ? <>
               <div className="settings-row settings-row-stacked"><div><strong>{t("settings.defaultGpu")}</strong><p>{t("settings.defaultGpuHint")}</p></div>
                 <select disabled={hardwareBusy} value={hardware.settings.defaultGpu?.localDeviceId ?? ""} onChange={event => {
                   const device = hardware.inventory.devices.find(item => item.localDeviceId === event.target.value);
-                  if (device) void saveHardware({ ...hardware.settings, defaultGpu: { localDeviceId: device.localDeviceId, deviceKind: device.deviceKind, selectionConfidence: device.selectionConfidence } });
+                  if (device) void saveHardware({ ...hardware.settings, defaultGpu: deviceSelection(device) });
                 }}>
                   <option value="" disabled>{hardware.inventory.devices.find(item => item.recommended)?.name ? `${t("gpu.recommended")}: ${hardware.inventory.devices.find(item => item.recommended)!.name}` : t("common.unavailable")}</option>
                   {hardware.inventory.devices.map(device => <option key={device.localDeviceId} value={device.localDeviceId}>{device.name}{device.recommended ? ` · ${t("gpu.recommended")}` : ""}</option>)}
                 </select>
               </div>
             </> : hardwareBusy ? <p className="settings-unavailable">{t("gpu.scanningDevices")}</p> : null}
-            {hardwareError && <p className="settings-unavailable">{hardwareError}</p>}
+            {hardwareError && <p className="settings-unavailable">{hardwareError}
+              {!hardware && <button type="button" disabled={hardwareBusy} className="hardware-check-again" onClick={() => setHardwareError(null)}>{t("geometry.checkAgain")}</button>}
+            </p>}
           </section>}
           {section === "mcp" && <section id="settings-panel-mcp" role="tabpanel" aria-labelledby="settings-tab-mcp"><McpSettingsPanel /></section>}
           {section === "privacy" && <section id="settings-panel-privacy" role="tabpanel" aria-labelledby="settings-tab-privacy">

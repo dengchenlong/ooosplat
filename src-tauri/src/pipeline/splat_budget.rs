@@ -27,17 +27,21 @@ const TANGO_SCALE: f64 = 2_462_476.0 * 0.063_362_106;
 const DECODE_LIMIT: u64 = 512 * 1024 * 1024;
 
 mod current;
+#[cfg(test)]
+pub(crate) use current::verify_launch_limit;
 pub(crate) use current::{
-    apply_current_budget, calculate_current, memory_protection_enabled, record_retry_limit,
-    verify_launch_limit, verify_saved_launch_limit, BudgetInput,
+    apply_current_budget, calculate_current, oom_retry_enabled, record_retry_limit,
+    switch_to_sparse_initialization, verify_frozen_launch, BudgetInput,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryProtection {
     pub memory_mib: Option<u64>,
-    /// The cap actually applied to this launch. Old v3 snapshots contain a
-    /// number; an explicit null means the saved automatic-retry switch was off.
+    /// Absent on legacy launches. Keep their serialized recipe byte-stable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<crate::engines::brush::BrushStorage>,
+    /// The cap actually applied. A null value must be explicitly recorded.
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub hardware_cap: Option<u32>,
     pub initial_points: u64,

@@ -1,7 +1,8 @@
-//! One point-budget rule for every actual training launch. In particular,
+//! Joint point budgets for ordinary and panoramic inputs. In particular,
 //! ERP face images are pixels, not six independent camera observations.
 use super::*;
 use crate::{
+    engines::brush::BrushStorage,
     presets::ResolvedBrushTrainingPreset,
     project::metadata::{BrushTrainingCheckpoint, PipelineStateFile},
     reconstruction::{direct_input::read_model, geometry::erp::budget_face_parents},
@@ -19,7 +20,7 @@ pub(crate) fn hardware_ceiling(memory_mib: Option<u64>) -> u32 {
         })
 }
 
-pub(crate) fn memory_protection_enabled(state: &PipelineStateFile) -> bool {
+pub(crate) fn oom_retry_enabled(state: &PipelineStateFile) -> bool {
     state
         .generation_policy
         .map_or(state.planner_enabled, |p| p.auto_retry_enabled)
@@ -470,8 +471,9 @@ pub(super) fn validate_current(
             p.initial_points,
         )
         .map_err(|_| invalid())?;
-        if p.hardware_cap
-            .is_some_and(|cap| cap != hardware_ceiling(p.memory_mib))
+        if (p.storage == Some(BrushStorage::Quant16M8) && p.hardware_cap.is_some())
+            || p.hardware_cap
+                .is_some_and(|cap| cap != hardware_ceiling(p.memory_mib))
             || p.memory_mib == Some(0)
             || p.retry_max_splats
                 .is_some_and(|n| n == 0 || u64::from(n) < p.initial_points)
@@ -510,10 +512,23 @@ pub(crate) fn apply_current_budget(
     mut template: ResolvedBrushTrainingPreset,
     memory: Option<u64>,
     initial: u64,
-    protection_enabled: bool,
+    legacy_cap_enabled: bool,
+    storage: Option<BrushStorage>,
 ) -> Result<ResolvedBrushTrainingPreset> {
+    if train
+        .execution_options
+        .is_some_and(|o| o.negotiates_storage())
+        != storage.is_some()
+    {
+        return Err(invalid());
+    }
     let memory = memory.filter(|&n| n > 0);
-    let hardware = launch_hardware_cap(memory, protection_enabled);
+    // Only the compatible low-memory recipe decouples the point budget
+    // from automatic retry. An older FP32 engine retains its prior limits.
+    let hardware = launch_hardware_cap(
+        memory,
+        legacy_cap_enabled && storage != Some(BrushStorage::Quant16M8),
+    );
     let raw = budget.requested_max_splats;
     let normal_cap = normal_launch_limit(raw, hardware, initial)?;
     let retry = if train.oom_retry_used {
@@ -555,6 +570,7 @@ pub(crate) fn apply_current_budget(
     }
     budget.current.as_mut().ok_or_else(invalid)?.protection = Some(MemoryProtection {
         memory_mib: memory,
+        storage,
         hardware_cap: hardware,
         initial_points: initial,
         effective_max_splats: actual_cap,
@@ -575,6 +591,13 @@ pub(crate) fn apply_current_budget(
 }
 
 pub(crate) fn record_retry_limit(train: &mut BrushTrainingCheckpoint, cap: u32) -> Result<()> {
+    if train
+        .fine_splat_budget
+        .is_none_or(|b| b.version != CURRENT_VERSION)
+    {
+        // Pre-v3 checkpoints store the actual ceiling on the resolved preset.
+        return Ok(());
+    }
     let budget = train.fine_splat_budget.as_mut().ok_or_else(invalid)?;
     let p = budget
         .current
@@ -583,7 +606,7 @@ pub(crate) fn record_retry_limit(train: &mut BrushTrainingCheckpoint, cap: u32) 
         .ok_or_else(invalid)?;
     if cap == 0
         || cap > p.effective_max_splats
-        || p.hardware_cap.is_none_or(|hardware| cap > hardware)
+        || p.hardware_cap.is_some_and(|hardware| cap > hardware)
         || u64::from(cap) < p.initial_points
     {
         return Err(invalid());
@@ -634,7 +657,11 @@ pub(crate) fn verify_saved_launch_limit(
         quality,
         resolved.preset.max_resolution,
     )?;
-    if p.initial_points != initial
+    if train
+        .execution_options
+        .is_some_and(|o| o.negotiates_storage())
+        != p.storage.is_some()
+        || p.initial_points != initial
         || resolved.preset.max_splats != Some(p.effective_max_splats)
         || resolved.configured_max_splats != Some(budget.requested_max_splats)
         || (!train.oom_retry_used && p.retry_max_splats.is_some())
@@ -645,6 +672,207 @@ pub(crate) fn verify_saved_launch_limit(
         return Err(invalid());
     }
     Ok(p.effective_max_splats)
+}
+
+/// The launch receipt, including any spent retry, wins over today's defaults.
+/// Only the first resolution is allowed to measure a new point budget.
+pub(crate) fn verify_frozen_launch(
+    state: &PipelineStateFile,
+    resolved: ResolvedBrushTrainingPreset,
+    memory: Option<u64>,
+    initial: u64,
+    sparse: Option<u64>,
+) -> Result<u32> {
+    let train = &state.brush_training;
+    let policy = state.generation_policy;
+    let initial_count = u32::try_from(initial).map_err(|_| invalid())?;
+    let budget = train.fine_splat_budget;
+    let preset = resolved.preset;
+    let original = match train.initial_resolved {
+        Some(saved) => saved,
+        None if policy.is_none() && !train.oom_retry_used && budget.is_none() => resolved,
+        None => return Err(invalid()),
+    };
+    if train.resolved != Some(resolved)
+        || preset.total_steps == 0
+        || preset.refine_every == 0
+        || preset.max_resolution == 0
+        || preset
+            .max_splats
+            .is_some_and(|cap| cap == 0 || cap < initial_count)
+        || preset.densification.is_some_and(|d| {
+            !d.growth_grad_threshold.is_finite()
+                || !d.growth_select_fraction.is_finite()
+                || d.growth_grad_threshold < 0.
+                || !(0.0..=1.0).contains(&d.growth_select_fraction)
+        })
+        || budget.is_some_and(|b| sparse.is_some_and(|points| b.sparse_points != points))
+        || (!train.oom_retry_used
+            && (train.oom_retry_started || train.oom_retry_source_count.is_some()))
+    {
+        return Err(invalid());
+    }
+    let rgb = train
+        .geometry
+        .as_ref()
+        .is_some_and(|g| g.rgb_fallback.is_some());
+    let cold = state
+        .reshoot
+        .as_ref()
+        .and_then(|r| r.recipe.as_ref())
+        .is_some_and(|r| {
+            r.training_fallbacks == 1
+                && r.actual.training == crate::pipeline::reshoot::TrainingMode::Cold
+        });
+    let mut expected = original;
+    let mut retry = None;
+    let normal = if let Some(b) = budget.filter(|b| b.version == CURRENT_VERSION) {
+        let protection = b.current.and_then(|d| d.protection).ok_or_else(invalid)?;
+        if protection.memory_mib != resolved.detected_total_memory_mb
+            || (policy.is_some_and(|p| p.uses_joint_splat_budget() && p.auto_retry_enabled)
+                && protection.storage != Some(BrushStorage::Quant16M8)
+                && protection.hardware_cap.is_none())
+        {
+            return Err(invalid());
+        }
+        verify_launch_limit(
+            train,
+            resolved,
+            memory,
+            initial,
+            state.preset,
+            protection.hardware_cap.is_some(),
+        )?;
+        retry = protection.retry_max_splats;
+        Some(normal_launch_limit(
+            b.requested_max_splats,
+            protection.hardware_cap,
+            initial,
+        )?)
+    } else if policy.is_some_and(|p| p.uses_joint_splat_budget()) {
+        return Err(invalid());
+    } else if let Some(b) = budget {
+        if resolved.panorama.is_some()
+            || policy.is_some_and(|p| !p.requires_pixel_budget(state.preset))
+        {
+            return Err(invalid());
+        }
+        let raw =
+            b.validated_ceiling_for_quality(b.sparse_points, state.preset, preset.max_resolution)?;
+        if resolved.configured_max_splats != Some(raw) {
+            return Err(invalid());
+        }
+        Some(raw.max(initial_count))
+    } else if let Some(pano) = resolved.panorama {
+        let requested = resolved.configured_max_splats.ok_or_else(invalid)?;
+        if pano.recipe_version == 3
+            || (pano.recipe_version == 2
+                && sparse.is_some_and(|n| n.checked_mul(40) != Some(u64::from(requested))))
+        {
+            return Err(invalid());
+        }
+        Some(
+            requested
+                .min(pano.memory_max_splats.unwrap_or(u32::MAX))
+                .max(initial_count),
+        )
+    } else if policy.is_some_and(|p| p.requires_pixel_budget(state.preset)) {
+        return Err(invalid());
+    } else {
+        original.preset.max_splats
+    };
+    if let Some(pano) = resolved.panorama {
+        if pano.quality != state.preset
+            || pano.initial_points != initial
+            || budget.is_some_and(|b| {
+                b.current.is_some_and(|d| {
+                    pano.recipe_version != 3
+                        || pano.memory_max_splats != d.protection.and_then(|p| p.hardware_cap)
+                })
+            })
+        {
+            return Err(invalid());
+        }
+    }
+    if rgb {
+        expected.preset.max_resolution = preset.max_resolution;
+        expected.configured_max_splats = resolved.configured_max_splats;
+    }
+    if rgb || cold {
+        expected.preset.max_splats = normal;
+        if let (Some(previous), Some(now)) = (&mut expected.panorama, resolved.panorama) {
+            previous.initial_points = now.initial_points;
+            previous.initial_points_override = now.initial_points_override;
+        }
+    }
+    if expected.preset.max_splats != normal {
+        return Err(invalid());
+    }
+    if train.oom_retry_used {
+        // Historical progress observations need not match the confirmed count
+        // that authorized an earlier attempt. Only its durable cap is binding.
+        let cap = if budget.is_some_and(|b| b.version == CURRENT_VERSION) {
+            retry.ok_or_else(invalid)?
+        } else {
+            preset.max_splats.ok_or_else(invalid)?
+        };
+        if cap == 0 || cap < initial_count || (!(rgb || cold) && normal.is_some_and(|n| cap >= n)) {
+            return Err(invalid());
+        }
+        expected.preset.max_splats = Some(normal.unwrap_or(u32::MAX).min(cap));
+    }
+    if expected != resolved {
+        return Err(invalid());
+    }
+    // Pre-policy manual presets could leave the Brush ceiling unspecified.
+    Ok(preset.max_splats.unwrap_or(u32::MAX))
+}
+
+/// Warm -> Cold changes the seed, never the measurement, device or retry
+/// allowance. Persist the new initialization and route in the same checkpoint.
+pub(crate) fn switch_to_sparse_initialization(
+    state: &mut PipelineStateFile,
+    initial: u64,
+    memory: Option<u64>,
+) -> Result<()> {
+    let train = &mut state.brush_training;
+    let mut actual = train.resolved.ok_or_else(invalid)?;
+    let mut hardware = actual.panorama.and_then(|p| p.memory_max_splats);
+    let mut retry = train
+        .oom_retry_used
+        .then_some(actual.preset.max_splats)
+        .flatten();
+    if let Some(details) = train
+        .fine_splat_budget
+        .as_mut()
+        .and_then(|b| b.current.as_mut())
+    {
+        let p = details.protection.as_mut().ok_or_else(invalid)?;
+        hardware = p.hardware_cap;
+        retry = p.retry_max_splats;
+        p.initial_points = initial;
+    }
+    if let Some(requested) = actual.configured_max_splats {
+        let normal = normal_launch_limit(requested, hardware, initial)?;
+        let cap = normal.min(retry.unwrap_or(u32::MAX));
+        actual.preset.max_splats = Some(cap);
+        if let Some(p) = train
+            .fine_splat_budget
+            .as_mut()
+            .and_then(|b| b.current.as_mut())
+            .and_then(|d| d.protection.as_mut())
+        {
+            p.effective_max_splats = cap;
+        }
+        if let Some(p) = &mut actual.panorama {
+            p.initial_points = initial;
+            p.initial_points_override =
+                initial > u64::from(requested.min(hardware.unwrap_or(u32::MAX)));
+        }
+    }
+    train.resolved = Some(actual);
+    verify_frozen_launch(state, actual, memory, initial, Some(initial))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -712,14 +940,14 @@ mod tests {
         for planner_enabled in [false, true] {
             state.planner_enabled = planner_enabled;
             state.generation_policy = None;
-            assert_eq!(memory_protection_enabled(&state), planner_enabled);
+            assert_eq!(oom_retry_enabled(&state), planner_enabled);
             for auto_retry_enabled in [false, true] {
                 state.generation_policy =
                     Some(crate::pipeline::generation_policy::GenerationPolicy {
                         auto_retry_enabled,
                         ..Default::default()
                     });
-                assert_eq!(memory_protection_enabled(&state), auto_retry_enabled);
+                assert_eq!(oom_retry_enabled(&state), auto_retry_enabled);
             }
         }
     }
@@ -746,6 +974,137 @@ mod tests {
             requested(d, 1000, 5000, 10_000_000).unwrap(),
             ceiling_with_coefficient(10_000_000, 1000, 5000, 0.6).unwrap()
         );
+    }
+
+    #[test]
+    fn quantized_storage_keeps_the_bicycle_formula_and_only_honors_a_real_retry() {
+        use crate::pipeline::generation_policy::GenerationPolicy;
+        let quality = Quality::High;
+        let mut budget = ordinary_budget(quality, 3_152_995_864);
+        budget.registered_images = 194;
+        budget.sparse_points = 52_878;
+        budget.tracked_points = 52_878;
+        budget.observations = 241_903;
+        budget.mean_track_length = 241_903.0 / 52_878.0;
+        budget.requested_max_splats = 4_148_006;
+        for memory in [None, Some(4096), Some(8192)] {
+            for enabled in [true, false] {
+                let policy = GenerationPolicy {
+                    auto_retry_enabled: enabled,
+                    ..Default::default()
+                };
+                let mut state = PipelineStateFile::created(quality);
+                state.generation_policy = Some(policy);
+                state.brush_training.execution_options = Some(Default::default());
+                let initial = budget.sparse_points;
+                let actual = apply_current_budget(
+                    &mut state.brush_training,
+                    budget,
+                    template(),
+                    memory,
+                    initial,
+                    enabled,
+                    Some(BrushStorage::Quant16M8),
+                )
+                .unwrap();
+                let json = serde_json::to_value(&state.brush_training).unwrap();
+                let proof = &json["fineSplatBudget"]["current"]["protection"];
+                assert_eq!(proof["storage"], "quant16-m8");
+                assert_eq!(proof["hardwareCap"], serde_json::Value::Null);
+                state.brush_training = serde_json::from_value(json.clone()).unwrap();
+                assert_eq!(
+                    state.brush_training.launch_storage(),
+                    BrushStorage::Quant16M8
+                );
+                assert_eq!(
+                    verify_frozen_launch(&state, actual, memory, initial, Some(initial)).unwrap(),
+                    4_148_006
+                );
+                assert_eq!(oom_retry_enabled(&state), enabled);
+                assert!(policy.oom_retry(actual, false, None, initial).is_none());
+                let retry = policy.oom_retry(actual, false, Some(3_327_933), initial);
+                assert_eq!(retry.is_some(), enabled);
+                if let Some(retry) = retry {
+                    let train = &mut state.brush_training;
+                    train.oom_retry_used = true;
+                    train.oom_retry_source_count = Some(3_327_933);
+                    train.resolved = Some(retry);
+                    record_retry_limit(train, 2_662_346).unwrap();
+                    assert_eq!(
+                        verify_frozen_launch(&state, retry, memory, initial, None).unwrap(),
+                        2_662_346
+                    );
+                    assert_eq!(
+                        state.brush_training.launch_storage(),
+                        BrushStorage::Quant16M8
+                    );
+                    assert!(policy
+                        .oom_retry(retry, true, Some(1_000_000), initial)
+                        .is_none());
+                }
+                let mut missing = json;
+                missing["fineSplatBudget"]["current"]["protection"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("storage");
+                state.brush_training = serde_json::from_value(missing).unwrap();
+                assert!(verify_frozen_launch(&state, actual, memory, initial, None).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn quantized_initialization_preserves_points_but_not_overflow_or_spurious_caps() {
+        for quality in [Quality::Fast, Quality::Balanced, Quality::High] {
+            let mut state = PipelineStateFile::created(quality);
+            state.generation_policy = Some(Default::default());
+            let budget = ordinary_budget(quality, 100_000);
+            let train = &mut state.brush_training;
+            train.execution_options = Some(Default::default());
+            let quantized = Some(BrushStorage::Quant16M8);
+            let init = 4_000_001;
+            assert!(apply_current_budget(
+                train,
+                budget,
+                template(),
+                Some(8192),
+                init,
+                true,
+                Some(BrushStorage::Fp32)
+            )
+            .is_err());
+            assert!(apply_current_budget(
+                train,
+                budget,
+                template(),
+                Some(8192),
+                u64::from(u32::MAX) + 1,
+                true,
+                quantized
+            )
+            .is_err());
+            let actual =
+                apply_current_budget(train, budget, template(), Some(8192), init, true, quantized)
+                    .unwrap();
+            assert_eq!(actual.preset.max_splats, Some(init as u32));
+            assert_eq!(
+                verify_frozen_launch(&state, actual, Some(8192), init, Some(100)).unwrap(),
+                init as u32
+            );
+            state
+                .brush_training
+                .fine_splat_budget
+                .as_mut()
+                .unwrap()
+                .current
+                .as_mut()
+                .unwrap()
+                .protection
+                .as_mut()
+                .unwrap()
+                .hardware_cap = Some(4_000_000);
+            assert!(verify_frozen_launch(&state, actual, Some(8192), init, None).is_err());
+        }
     }
 
     #[test]
@@ -797,9 +1156,10 @@ mod tests {
                 .unwrap();
                 for enabled in [false, true] {
                     let mut train = BrushTrainingCheckpoint::default();
-                    let actual =
-                        apply_current_budget(&mut train, budget, template, memory, 100, enabled)
-                            .unwrap();
+                    let actual = apply_current_budget(
+                        &mut train, budget, template, memory, 100, enabled, None,
+                    )
+                    .unwrap();
                     let expected = if enabled {
                         976
                     } else {
@@ -820,6 +1180,24 @@ mod tests {
                         verify_launch_limit(&train, actual, memory, 100, quality, enabled).unwrap(),
                         expected
                     );
+                    let mut modern = BrushTrainingCheckpoint {
+                        execution_options: Some(Default::default()),
+                        ..Default::default()
+                    };
+                    let actual = apply_current_budget(
+                        &mut modern,
+                        budget,
+                        template,
+                        memory,
+                        100,
+                        enabled,
+                        Some(BrushStorage::Quant16M8),
+                    )
+                    .unwrap();
+                    assert_eq!(actual.preset.max_splats, Some(budget.requested_max_splats));
+                    assert_eq!(actual.panorama.unwrap().memory_max_splats, None);
+                    assert_eq!(actual.preset.densification, template.preset.densification);
+                    assert_eq!(actual.preset.total_steps, template.preset.total_steps);
                 }
             }
         }
@@ -831,7 +1209,8 @@ mod tests {
         let budget = ordinary_budget(Quality::High, 20_000_000_000);
         let original = template();
         assert!(budget.requested_max_splats > 4_000_000);
-        let actual = apply_current_budget(&mut t, budget, original, Some(8192), 500, true).unwrap();
+        let actual =
+            apply_current_budget(&mut t, budget, original, Some(8192), 500, true, None).unwrap();
         assert_eq!(actual.preset.max_splats, Some(4_000_000));
         assert_eq!(actual.preset.total_steps, original.preset.total_steps);
         assert_eq!(actual.preset.max_resolution, original.preset.max_resolution);
@@ -851,10 +1230,12 @@ mod tests {
             let budget = ordinary_budget(quality, 100_000);
             let mut t = BrushTrainingCheckpoint::default();
             let actual =
-                apply_current_budget(&mut t, budget, template(), None, 1_000_000, true).unwrap();
+                apply_current_budget(&mut t, budget, template(), None, 1_000_000, true, None)
+                    .unwrap();
             assert_eq!(actual.preset.max_splats, Some(1_000_000));
-            let error = apply_current_budget(&mut t, budget, template(), None, 1_000_001, true)
-                .unwrap_err();
+            let error =
+                apply_current_budget(&mut t, budget, template(), None, 1_000_001, true, None)
+                    .unwrap_err();
             assert!(error.to_string().contains("初始点数（1000001）超过本次生成的显存保护上限（1000000）。建议降低档位或减少素材量后重新生成。"));
             assert_eq!(t.resolved, Some(actual));
         }
@@ -868,7 +1249,8 @@ mod tests {
                 assert!(budget.requested_max_splats > hardware_ceiling(memory));
                 let mut t = BrushTrainingCheckpoint::default();
                 let actual =
-                    apply_current_budget(&mut t, budget, template(), memory, 500, false).unwrap();
+                    apply_current_budget(&mut t, budget, template(), memory, 500, false, None)
+                        .unwrap();
                 assert_eq!(actual.preset.max_splats, Some(budget.requested_max_splats));
                 let saved_json = serde_json::to_value(&t).unwrap();
                 assert!(
@@ -890,16 +1272,23 @@ mod tests {
                 let initial = u64::from(hardware_ceiling(memory)) + 1;
                 assert!(u64::from(small.requested_max_splats) < initial);
                 let actual =
-                    apply_current_budget(&mut t, small, template(), memory, initial, false)
+                    apply_current_budget(&mut t, small, template(), memory, initial, false, None)
                         .unwrap();
                 assert_eq!(actual.preset.max_splats, Some(initial as u32));
                 assert_eq!(
                     verify_launch_limit(&t, actual, memory, initial, quality, false).unwrap(),
                     initial as u32
                 );
-                assert!(
-                    apply_current_budget(&mut t, small, template(), memory, initial, true).is_err()
-                );
+                assert!(apply_current_budget(
+                    &mut t,
+                    small,
+                    template(),
+                    memory,
+                    initial,
+                    true,
+                    None
+                )
+                .is_err());
                 assert!(apply_current_budget(
                     &mut t,
                     small,
@@ -907,6 +1296,7 @@ mod tests {
                     memory,
                     u64::from(u32::MAX) + 1,
                     false,
+                    None,
                 )
                 .is_err());
                 assert_eq!(t.resolved, Some(actual));
@@ -915,10 +1305,10 @@ mod tests {
     }
 
     #[test]
-    fn historical_v3_cap_is_verified_before_recomputing_for_disabled_protection() {
+    fn historical_v3_cap_is_retained_when_protection_default_changes() {
         let budget = ordinary_budget(Quality::High, 20_000_000_000);
         let mut t = BrushTrainingCheckpoint::default();
-        let old = apply_current_budget(&mut t, budget, template(), None, 500, true).unwrap();
+        let old = apply_current_budget(&mut t, budget, template(), None, 500, true, None).unwrap();
         let encoded = serde_json::to_value(&t).unwrap();
         assert_eq!(
             encoded["fineSplatBudget"]["current"]["protection"]["hardwareCap"],
@@ -930,20 +1320,144 @@ mod tests {
             .unwrap()
             .remove("hardwareCap");
         assert!(serde_json::from_value::<BrushTrainingCheckpoint>(missing_cap).is_err());
-        let mut restored: BrushTrainingCheckpoint =
-            serde_json::from_value(encoded.clone()).unwrap();
+        let restored: BrushTrainingCheckpoint = serde_json::from_value(encoded.clone()).unwrap();
         assert_eq!(serde_json::to_value(&restored).unwrap(), encoded);
         assert_eq!(
             verify_saved_launch_limit(&restored, old, 500, Quality::High).unwrap(),
             1_000_000
         );
-        assert!(verify_launch_limit(&restored, old, None, 500, Quality::High, false).is_err());
-        let actual = apply_current_budget(&mut restored, budget, old, None, 500, false).unwrap();
-        assert_eq!(actual.preset.max_splats, Some(budget.requested_max_splats));
+        let mut state = PipelineStateFile::created(Quality::High);
+        state.generation_policy = Some(crate::pipeline::generation_policy::GenerationPolicy {
+            auto_retry_enabled: false,
+            ..Default::default()
+        });
+        state.brush_training = restored;
         assert_eq!(
-            verify_launch_limit(&restored, actual, None, 500, Quality::High, false).unwrap(),
-            budget.requested_max_splats
+            verify_frozen_launch(&state, old, None, 500, Some(100)).unwrap(),
+            1_000_000
         );
+        assert_eq!(
+            serde_json::to_value(&state.brush_training).unwrap(),
+            encoded
+        );
+        assert!(verify_frozen_launch(&state, old, Some(2048), 500, None).is_err());
+    }
+
+    #[test]
+    fn v8_actual_budget_survives_replay_and_validates_resolution_and_sparse_points() {
+        use crate::pipeline::generation_policy::GenerationPolicy;
+        let quality = Quality::Balanced;
+        let policy = GenerationPolicy {
+            version: 8,
+            ..Default::default()
+        };
+        let mut state = PipelineStateFile::created(quality);
+        state.generation_policy = Some(policy);
+        let plan = policy.resolution(quality, None, 96, 64, false);
+        let budget = FineSplatBudget {
+            version: TIER_VERSION,
+            coefficient: 0.4,
+            registered_images: 30,
+            effective_pixels: 184_320,
+            sparse_points: 32,
+            tracked_points: 32,
+            observations: 960,
+            mean_track_length: 30.0,
+            requested_max_splats: 12_385,
+            quality: Some(quality),
+            training_max_resolution: Some(96),
+            current: None,
+        };
+        let actual = policy
+            .training_with_max_resolution(quality, None, &plan, 32, 32, Some(&budget), 96)
+            .unwrap();
+        state.brush_training.initial_resolved = Some(actual);
+        state.brush_training.resolved = Some(actual);
+        state.brush_training.fine_splat_budget = Some(budget);
+        assert_eq!(
+            verify_frozen_launch(&state, actual, None, 32, Some(32)).unwrap(),
+            12_385
+        );
+        assert!(verify_frozen_launch(&state, actual, None, 32, Some(33)).is_err());
+        state
+            .brush_training
+            .fine_splat_budget
+            .as_mut()
+            .unwrap()
+            .training_max_resolution = Some(95);
+        assert!(verify_frozen_launch(&state, actual, None, 32, Some(32)).is_err());
+        state.brush_training.fine_splat_budget = None;
+        assert!(verify_frozen_launch(&state, actual, None, 32, Some(32)).is_err());
+        for quality in [Quality::Fast, Quality::Balanced, Quality::High] {
+            let mut state = PipelineStateFile::created(quality);
+            state.generation_policy = Some(policy);
+            let actual = policy
+                .panorama_training(quality, None, 1600, 32, 32)
+                .unwrap();
+            state.brush_training.initial_resolved = Some(actual);
+            state.brush_training.resolved = Some(actual);
+            assert_eq!(
+                verify_frozen_launch(&state, actual, None, 32, Some(32)).unwrap(),
+                actual.preset.max_splats.unwrap()
+            );
+            assert!(verify_frozen_launch(&state, actual, None, 33, Some(32)).is_err());
+        }
+    }
+
+    #[test]
+    fn saved_retry_uses_the_launch_receipt_even_if_old_observations_differ() {
+        let mut state = PipelineStateFile::created(Quality::High);
+        state.generation_policy = Some(Default::default());
+        let budget = ordinary_budget(Quality::High, 20_000_000_000);
+        let original = apply_current_budget(
+            &mut state.brush_training,
+            budget,
+            template(),
+            Some(2),
+            500,
+            true,
+            None,
+        )
+        .unwrap();
+        let mut retry = original;
+        retry.preset.max_splats = Some(800);
+        let train = &mut state.brush_training;
+        train.oom_retry_used = true;
+        train.oom_retry_source_count = Some(700);
+        train.resolved = Some(retry);
+        record_retry_limit(train, 800).unwrap();
+        for started in [false, true] {
+            state.generation_policy.as_mut().unwrap().version = if started { 8 } else { 9 };
+            state.brush_training.oom_retry_started = started;
+            assert_eq!(
+                verify_frozen_launch(&state, retry, Some(2), 500, Some(100)).unwrap(),
+                800
+            );
+            assert_eq!(state.brush_training.oom_retry_source_count, Some(700));
+            assert_eq!(state.brush_training.initial_resolved, Some(original));
+        }
+        state
+            .brush_training
+            .initial_resolved
+            .as_mut()
+            .unwrap()
+            .preset
+            .refine_every += 1;
+        assert!(verify_frozen_launch(&state, retry, Some(2), 500, None).is_err());
+        state.brush_training.initial_resolved = Some(original);
+        state
+            .brush_training
+            .fine_splat_budget
+            .as_mut()
+            .unwrap()
+            .current
+            .as_mut()
+            .unwrap()
+            .protection
+            .as_mut()
+            .unwrap()
+            .retry_max_splats = Some(801);
+        assert!(verify_frozen_launch(&state, retry, Some(2), 500, None).is_err());
     }
 
     #[test]
@@ -952,7 +1466,8 @@ mod tests {
         let mut t = BrushTrainingCheckpoint::default();
         let initial = 600_000;
         let original =
-            apply_current_budget(&mut t, budget, template(), Some(8192), initial, true).unwrap();
+            apply_current_budget(&mut t, budget, template(), Some(8192), initial, true, None)
+                .unwrap();
         let count = Some(3_750_000);
         let retry =
             crate::pipeline::generation_policy::oom_retry_preset(original, count, initial).unwrap();
@@ -967,7 +1482,7 @@ mod tests {
         );
 
         let actual =
-            apply_current_budget(&mut t, budget, retry, Some(1024), initial, false).unwrap();
+            apply_current_budget(&mut t, budget, retry, Some(1024), initial, false, None).unwrap();
         assert_eq!(actual.preset.max_splats, Some(3_000_000));
         assert_eq!(
             verify_launch_limit(&t, actual, Some(1024), initial, Quality::High, false).unwrap(),
@@ -976,13 +1491,16 @@ mod tests {
         let saved = serde_json::to_vec(&t).unwrap();
         let mut t: BrushTrainingCheckpoint = serde_json::from_slice(&saved).unwrap();
         let actual =
-            apply_current_budget(&mut t, budget, actual, Some(2048), initial, true).unwrap();
+            apply_current_budget(&mut t, budget, actual, Some(2048), initial, true, None).unwrap();
         assert_eq!(actual.preset.max_splats, Some(1_000_000));
-        let actual = apply_current_budget(&mut t, budget, actual, None, initial, false).unwrap();
+        let actual =
+            apply_current_budget(&mut t, budget, actual, None, initial, false, None).unwrap();
         assert_eq!(actual.preset.max_splats, Some(3_000_000));
         assert!(t.oom_retry_used && t.oom_retry_started);
         assert_eq!(t.oom_retry_source_count, count);
-        assert!(apply_current_budget(&mut t, budget, actual, None, 3_000_001, false).is_err());
+        assert!(
+            apply_current_budget(&mut t, budget, actual, None, 3_000_001, false, None).is_err()
+        );
         assert_eq!(t.resolved, Some(actual));
     }
 
@@ -998,7 +1516,8 @@ mod tests {
             oom_retry_source_count: Some(1000),
             ..Default::default()
         };
-        let actual = apply_current_budget(&mut t, budget, old, Some(8192), 100, true).unwrap();
+        let actual =
+            apply_current_budget(&mut t, budget, old, Some(8192), 100, true, None).unwrap();
         assert!(budget.requested_max_splats > 800);
         assert_eq!(
             actual.configured_max_splats,
@@ -1017,7 +1536,7 @@ mod tests {
                 .retry_max_splats,
             Some(800)
         );
-        assert!(apply_current_budget(&mut t, budget, old, Some(8192), 801, true).is_err());
+        assert!(apply_current_budget(&mut t, budget, old, Some(8192), 801, true, None).is_err());
     }
 
     #[test]

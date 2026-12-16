@@ -288,9 +288,13 @@ pub(crate) struct McpTools {
 
 async fn gpu_inventory_public(tools: &McpTools) -> Result<Value> {
     let inventory = crate::engines::gpu_selection::inventory(&tools.engines, false).await?;
-    Ok(json!({
+    Ok(gpu_inventory_value(&inventory))
+}
+
+fn gpu_inventory_value(inventory: &crate::engines::gpu_selection::GpuInventory) -> Value {
+    json!({
         "recommended_device_id": inventory.recommended_device_id,
-        "devices": inventory.devices.into_iter().map(|device| json!({
+        "devices": inventory.devices.iter().map(|device| json!({
             "device_id": device.local_device_id,
             "name": device.name,
             "vendor": device.vendor,
@@ -300,7 +304,7 @@ async fn gpu_inventory_public(tools: &McpTools) -> Result<Value> {
             "recommended": device.recommended,
             "same_model_order_only": device.duplicate_model,
         })).collect::<Vec<_>>()
-    }))
+    })
 }
 
 async fn resolve_gpu_selection(
@@ -315,13 +319,18 @@ async fn resolve_gpu_selection(
             "No Brush-compatible hardware graphics device is available",
         ));
     }
-    let find = |selection: &crate::engines::gpu_selection::GpuSelection| {
-        inventory.devices.iter().find(|device| {
-            device.local_device_id == selection.local_device_id
-                && device.device_kind == selection.device_kind
-        })
-    };
+    let find = |selection: &crate::engines::gpu_selection::GpuSelection| inventory.find(selection);
     if let Some(requested) = requested {
+        if let Some(saved) = saved {
+            if saved == requested || inventory.same_physical(&saved, &requested) {
+                return Ok(saved);
+            }
+
+            return Err(ServiceError::new(
+                "GPU_SELECTION_CHANGED",
+                "The task already has a different GPU binding",
+            ));
+        }
         return find(&requested)
             .map(|device| device.selection())
             .ok_or_else(|| {
@@ -332,32 +341,42 @@ async fn resolve_gpu_selection(
             });
     }
     if let Some(saved) = saved {
-        if let Some(device) = find(&saved) {
-            return Ok(device.selection());
+        if find(&saved).is_some() {
+            return Ok(saved);
         }
-        return gpu_confirmation_required(tools).await;
+        return Err(ServiceError::new(
+            "GPU_SELECTION_UNAVAILABLE",
+            "The original GPU is unavailable",
+        ));
     }
-    if inventory.devices.len() == 1 {
-        return Ok(inventory.devices[0].selection());
-    }
-    let settings = crate::project::catalog::hardware_settings_for_inventory(&inventory).await?;
-    if !settings.ask_on_multiple_gpus {
-        if let Some(default) = settings.default_gpu.as_ref().and_then(find) {
-            return Ok(default.selection());
-        }
-    }
-    gpu_confirmation_required(tools).await
+    first_gpu_from_inventory(&inventory).await
 }
 
-async fn gpu_confirmation_required(
-    tools: &McpTools,
+pub(crate) async fn first_task_gpu(
+    engines: &EnginePaths,
 ) -> Result<crate::engines::gpu_selection::GpuSelection> {
+    let inventory = crate::engines::gpu_selection::inventory(engines, true).await?;
+    if inventory.devices.is_empty() {
+        return Err(ServiceError::new(
+            "GPU_UNAVAILABLE",
+            "No Brush-compatible hardware graphics device is available",
+        ));
+    }
+    first_gpu_from_inventory(&inventory).await
+}
+
+async fn first_gpu_from_inventory(
+    inventory: &crate::engines::gpu_selection::GpuInventory,
+) -> Result<crate::engines::gpu_selection::GpuSelection> {
+    if let Some(selected) = inventory.configured_selection().await? {
+        return Ok(selected);
+    }
     let mut error = ServiceError::new(
         "CONFIRMATION_REQUIRED",
         "Ask the user to choose a concrete GPU before starting generation.",
     );
     error.details = Some(
-        json!({"question":{"key":"gpu_selection","title":{"zh-CN":"选择生成使用的显卡","en":"Choose a GPU for generation"},"options":gpu_inventory_public(tools).await?}}),
+        json!({"question":{"key":"gpu_selection","title":{"zh-CN":"选择生成使用的显卡","en":"Choose a GPU for generation"},"options":gpu_inventory_value(inventory)}}),
     );
     Err(error)
 }
@@ -701,6 +720,22 @@ fn generation_capabilities() -> Vec<&'static str> {
     .collect()
 }
 
+pub(crate) async fn generation_admission(
+    imports: Option<&crate::imports::ImportController>,
+) -> Result<Option<tokio::sync::MutexGuard<'_, ()>>> {
+    let Some(imports) = imports else {
+        return Ok(None);
+    };
+    let guard = imports.admission().await;
+    if imports.is_active().await {
+        return Err(ServiceError::new(
+            "TASK_BUSY",
+            "已有 Gaussian 导入正在进行，请等待完成后再启动任务",
+        ));
+    }
+    Ok(Some(guard))
+}
+
 impl McpTools {
     pub(crate) async fn dispatch(&self, name: &str, args: Value) -> Result<Value> {
         let mut result = self.dispatch_inner(name, args).await;
@@ -728,8 +763,14 @@ impl McpTools {
                 let engines_ready = engines
                     .iter()
                     .all(|engine| engine.exists && engine.can_start);
+                let imports = self
+                    .app
+                    .as_ref()
+                    .map(|app| app.state::<crate::imports::ImportController>().inner());
+                let admission = generation_admission(imports).await;
                 let active = self.tasks.running().await?;
-                let can_start = active.is_none() && engines_ready;
+                let can_start = admission.is_ok() && active.is_none() && engines_ready;
+                drop(admission);
                 Ok(
                     json!({"app_version":env!("CARGO_PKG_VERSION"),"engines":engines.into_iter().map(public_engine_status).collect::<Vec<_>>(),"authorized_input_roots":self.settings.input_roots,"capabilities":generation_capabilities(),"generation_policy_version":crate::pipeline::generation_policy::VERSION,
                     "geometry_assistance":geometry,
@@ -762,65 +803,50 @@ impl McpTools {
                     generation::create(self, args).await
                 }
             }
-            "resume_task" => {
-                let request: ResumeRequest = parse(args)?;
+            "resume_task" | "start_task" => {
+                let (id, expected_run, selection) = if name == "resume_task" {
+                    let request: ResumeRequest = parse(args)?;
+                    (
+                        request.task_id,
+                        Some(request.expected_run_id),
+                        request.gpu_selection,
+                    )
+                } else {
+                    let request: StartTaskRequest = parse(args)?;
+                    (
+                        request.task_id,
+                        request.retry_failed_run_id,
+                        request.gpu_selection,
+                    )
+                };
                 let tasks = self.tasks.clone().with_invocation_access(
                     crate::pipeline::access::InvocationAccess::restricted(
                         self.settings.input_roots.clone(),
                     ),
                 );
-                let saved = tasks.get(request.task_id).await?;
-                let selection =
-                    resolve_gpu_selection(self, request.gpu_selection, saved.gpu_selection).await?;
-                tasks.set_gpu_selection(request.task_id, selection).await?;
-                value(
-                    tasks
-                        .continue_identified(
-                            request.task_id,
-                            request.expected_run_id,
-                            self.engines.clone(),
-                            self.telemetry.clone(),
-                        )
-                        .await?,
-                )
+                let app = self.app.clone();
+                let engines = self.engines.clone();
+                let telemetry = self.telemetry.clone();
+                // Keep the desktop import guard through Starting even when an
+                // MCP client disconnects while GPU admission is pending.
+                tokio::spawn(async move {
+                    let imports = app
+                        .as_ref()
+                        .map(|app| app.state::<crate::imports::ImportController>().inner());
+                    let _admission = generation_admission(imports).await?;
+                    value(
+                        tasks
+                            .start_selected(id, expected_run, selection, engines, telemetry)
+                            .await?,
+                    )
+                })
+                .await
+                .map_err(|e| ServiceError::new("START_FAILED", e.to_string()))?
             }
             "start_model_export"
             | "get_model_export_status"
             | "confirm_model_export"
             | "cancel_model_export" => exports::dispatch(self.app.as_ref(), name, args).await,
-            "start_task" => {
-                let request: StartTaskRequest = parse(args)?;
-                let tasks = self.tasks.clone().with_invocation_access(
-                    crate::pipeline::access::InvocationAccess::restricted(
-                        self.settings.input_roots.clone(),
-                    ),
-                );
-                let saved = tasks.get(request.task_id).await?;
-                let selection =
-                    resolve_gpu_selection(self, request.gpu_selection, saved.gpu_selection).await?;
-                tasks.set_gpu_selection(request.task_id, selection).await?;
-                if let Some(failed_run) = request.retry_failed_run_id {
-                    return value(
-                        tasks
-                            .continue_identified(
-                                request.task_id,
-                                failed_run,
-                                self.engines.clone(),
-                                self.telemetry.clone(),
-                            )
-                            .await?,
-                    );
-                }
-                value(
-                    tasks
-                        .start(
-                            request.task_id,
-                            self.engines.clone(),
-                            self.telemetry.clone(),
-                        )
-                        .await?,
-                )
-            }
             "get_task_status" => {
                 let request: TaskRequest = parse(args)?;
                 let task = self.tasks.get(request.task_id).await?;

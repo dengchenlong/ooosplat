@@ -4,20 +4,35 @@ import { mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import net from 'node:net';
 import path from 'node:path';
+import { stageBundledResources } from './bundled-resources';
 
 export interface Media {
   name: string; kind: 'images' | 'video'; count?: number; width?: number; height?: number;
   portrait?: boolean; alpha?: boolean; transparent?: boolean; erp?: boolean; fps?: number;
   duration?: number; timestamps?: number[]; reportedFrameCount?: number; missingFrames?: number[]; jpeg?: boolean; mismatchedDimensions?: boolean;
+  probeTimestampOverrides?: Record<number, { kind: 'unavailable' | 'missing' } | { kind: 'seconds'; seconds: number }>;
+}
+export interface GpuFixture {
+  id: string; name: string; vendorId: number; deviceId: number; pciBusId?: string; luid?: number;
+  kind?: 'discreteGpu' | 'integratedGpu'; brushIndex?: number; cudaIndex?: number;
+  dawnIndex?: number; dawnPciBusId?: string; preferredDawnIndex?: number; recommended?: boolean;
+  probeFailure?: 'dxc' | 'queue_oom' | 'fail_fast' | 'crash';
 }
 export interface Scenario {
   name: string; inputs: Media[]; allowedOperations?: string[]; multipleGpus?: boolean; cpuColmap?: boolean; sharedJsonReaders?: boolean;
   gpuMemoryMib?: (number | null)[];
+  legacyBrush?: boolean;
+  gpuAdapters?: GpuFixture[];
+  gpuAdaptersAfterRestart?: GpuFixture[];
   geometry?: boolean; geometryWebgpu?: boolean; geometryBundled?: boolean; geometryCompute?: boolean;
+  bundledBrushQuant16M8?: boolean;
   sogSh3Fixture?: boolean;
   assistanceUnavailable?: boolean;
   startupWhileChecking?: boolean;
-  faults?: { operation: string; occurrence: number; outcome: 'success' | 'geometry' | 'mapper_bad_pair' | 'mapper_rejected_success' | 'disconnected_matches' | 'oom' | 'oom_unknown' | 'oom_legacy' | 'export' | 'crash' | 'io' | 'zero' | 'webgpu_incompatible' | 'geometry_incompatible' | 'geometry_oom' | 'dxc' | 'queue_oom' | 'fail_fast' | 'native_failed' | 'io_then_incompatible'; gate?: string; registered?: number; task?: number; source?: string; registeredBySource?: Record<string, number> }[];
+  faults?: { operation: string; occurrence: number; outcome: 'success' | 'geometry' | 'mapper_bad_pair' | 'mapper_rejected_success'
+    | 'mapper_empty_then_valid' | 'mapper_empty_only' | 'mapper_dangling_empty' | 'mapper_broken_nonempty'
+    | 'truncated_matrix' | 'damaged_prior_group'
+    | 'disconnected_matches' | 'oom' | 'oom_unknown' | 'oom_legacy' | 'export' | 'crash' | 'io' | 'zero' | 'webgpu_incompatible' | 'geometry_incompatible' | 'geometry_oom' | 'dxc' | 'queue_oom' | 'fail_fast' | 'native_failed' | 'io_then_incompatible'; gate?: string; cpuPreflightMs?: number; gpuProbeMs?: number; registered?: number; task?: number; source?: string; registeredBySource?: Record<string, number> }[];
   barriers?: BarrierRule[];
   lateEvent?: { id: string; task: number; operation: string };
 }
@@ -25,21 +40,62 @@ export interface BarrierRule { id: string; operation: string; boundary: 'partial
 export interface Scope { taskId: string | null; runId: string | null; taskOrdinal: number; runOrdinal: number; sourceId: string | null; sourceName: string | null; operationId: number | null }
 export interface Hit { id: string; ruleId: string; scope: Scope; operation: string; boundary: string; occurrence: number; evidence: any; disposition: string }
 export interface TaskRef { taskId: string; runId: string }
+export interface GpuProof {
+  event: 'adapterQualified' | 'backendVerified' | 'dawnAdapterObserved' | 'geometryAdapterObserved'
+    | 'brushAdapterObserved' | 'colmapAdapterObserved';
+  adapter: string; adapterPciBusId: string | null; index?: number; count?: number;
+  provider?: string; bindingEvidence?: string; gpuComputeNodes?: number; backend?: string;
+}
 export interface Call {
   sequence: number; engine: string; operation: string; args: string[]; environment: [string, string][];
-  outcome: string; datasetInitFiles: string[];
+  outcome: string; datasetInitFiles: string[]; workingDirectory?: string | null;
   datasetInitSha256?: [string, string][];
   runId?: string; pipelineOperation?: { id: number; attempt: number; sourceId?: string };
   scope?: Scope;
   inputLists?: Record<string,string[]>;
   capabilityRequest?: any;
+  gpuProof?: GpuProof[];
+  startedAtMs?: number;
+  finishedAtMs?: number;
+  exitCode?: number;
+  webgpuIncompatible?: { event: 'webgpuIncompatible'; reason: string };
 }
 export interface Snapshot {
   inputs: string[]; calls: Call[]; pending: string[];
+  brushChangeIdentityAvailable: boolean | null;
   tasks: { task_id: string; run_id: string; status: string; error: unknown; project_id: string; automatically_retried: boolean; [key: string]: any }[];
   projects: { taskId: string; path: string; state: Record<string, any>; metadata: Record<string, any> }[];
   lifecycle: { hits: Hit[]; consumed: string[]; counts: Record<string, number> };
 }
+// A second lookup may reuse a successful --help only with reliable change
+// evidence. An I/O error or missing observation cannot select either branch.
+export function brushRecheck(snapshot: Snapshot) {
+  expect(typeof snapshot.brushChangeIdentityAvailable).toBe('boolean');
+  return snapshot.brushChangeIdentityAvailable ? [] : ['brush:help'];
+}
+
+export function expectBrushHelp(call: Call) {
+  expect(call).toMatchObject({ engine: 'brush', operation: 'help', outcome: 'success',
+    args: ['--help'], environment: [], workingDirectory: null, logPath: null,
+    datasetInitFiles: [], datasetInitSha256: [], inputLists: {}, pipelineOperation: null });
+  expect(call.inputLists).toEqual({});
+}
+
+export function expectCapabilitySequence(snapshot: Snapshot, outcomes: ('success' | 'cancelled' | 'failed')[]) {
+  const recheck = brushRecheck(snapshot);
+  const expected = outcomes.flatMap((outcome, i) => [
+    ...(i === 0 ? ['brush:help'] : recheck), 'inference:check-predict',
+    ...(outcome === 'success' ? ['geometry:check-pair'] : []),
+  ]);
+  expect(snapshot.calls.map(c => `${c.engine}:${c.operation}`)).toEqual(expected);
+  expect(snapshot.calls.filter(c => c.operation === 'check-predict').map(c => c.outcome)).toEqual(outcomes);
+  for (const call of snapshot.calls) {
+    expect(call.scope).toMatchObject({ taskId: null, runId: null });
+    if (call.engine === 'brush') expectBrushHelp(call);
+    if (call.engine === 'geometry') expect(call.outcome).toBe('success');
+  }
+}
+
 /** A new process qualifies the device even when it restores a historical task.
  * Permit only the exact synthetic startup operations, never a task restart. */
 export function expectStartupCapabilityChecks(before: Snapshot, restarted: Snapshot, expected: string[]) {
@@ -80,13 +136,15 @@ export class NativeApp {
   page!: Page;
   private output = '';
   private readonly configuredAssistance = new Set<string>();
-  constructor(public root: string, private token: string, private playwright: typeof import('@playwright/test').chromium, private geometryAvailable = false) {}
+  constructor(public root: string, private token: string, private playwright: typeof import('@playwright/test').chromium,
+    private geometryAvailable = false, private keepMissingVideos = false) {}
   async start(waitForAssistance = true) {
     const port = await freePort();
     this.process = spawn(e2eExecutable('ooo-splat-e2e'), [], {
       cwd: workspace, windowsHide: true, env: {
         ...process.env, OOOSPLAT_E2E_ROOT: this.root, OOOSPLAT_E2E_TOKEN: this.token,
         OOOSPLAT_E2E_CDP_PORT: String(port),
+        OOOSPLAT_E2E_KEEP_MISSING_VIDEOS: this.keepMissingVideos ? '1' : '0',
         TEMP: path.join(this.root, 'temp'), TMP: path.join(this.root, 'temp'),
         WEBVIEW2_USER_DATA_FOLDER: path.join(this.root, 'webview'),
         WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port} --remote-debugging-address=127.0.0.1 --disable-background-networking`,
@@ -100,14 +158,25 @@ export class NativeApp {
       if (this.process?.exitCode != null) throw new Error(`E2E application exited ${this.process.exitCode}: ${this.output}`);
       try { return (await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(1000) })).ok; } catch { return false; }
     }, { timeout: 60_000, message: 'Test WebView2 must expose its local CDP endpoint' }).toBe(true);
-    this.browser = await this.playwright.connectOverCDP(`http://127.0.0.1:${port}`);
+    // Keep the default context settings owned by the real WebView2 window.
+    this.browser = await this.playwright.connectOverCDP(`http://127.0.0.1:${port}`, { noDefaults: true });
     await expect.poll(() => this.browser!.contexts()[0]?.pages().length ?? 0).toBeGreaterThan(0);
     this.page = this.browser.contexts()[0].pages()[0];
     await this.page.waitForURL('http://127.0.0.1:1429/**');
     await this.page.waitForLoadState('domcontentloaded');
     await expect(this.page.locator('.quality-option')).toHaveCount(3);
-    const language = this.page.locator('.language-action');
-    if ((await language.innerText()).includes('中文')) await language.click();
+    const initialLocale = await this.page.evaluate(() => {
+      try {
+        const saved = localStorage.getItem('ooo-splat-language');
+        if (saved === 'zh-CN' || saved === 'en') return saved;
+      } catch { /* Use the system language when storage is unavailable. */ }
+      return navigator.language.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en';
+    });
+    const html = this.page.locator('html');
+    // The static page starts in zh-CN. Wait for the language provider before deciding whether to switch.
+    await expect(html).toHaveAttribute('lang', initialLocale);
+    if (initialLocale === 'en') await this.page.locator('.language-action').click();
+    await expect(html).toHaveAttribute('lang', 'zh-CN');
     await expect(this.page.locator('.engine-summary[data-engines-ready="true"]')).toBeVisible();
     await expect(this.page.locator('.workspace[data-history-ready="true"]')).toBeVisible();
     // Core-engine readiness no longer waits for the optional calculation.
@@ -277,17 +346,23 @@ export class NativeApp {
     this.process = null;
   }
 }
-export const test = base.extend<{ app: NativeApp; scenario: Scenario }>({
+export const test = base.extend<{ app: NativeApp; scenario: Scenario; keepMissingVideos: boolean }>({
   scenario: [{ name: 'ordinary', inputs: [{ name: 'photos', kind: 'images' }] }, { option: true }],
-  app: async ({ playwright, scenario }, use, info) => {
+  keepMissingVideos: [false, { option: true }],
+  app: async ({ playwright, scenario, keepMissingVideos }, use, info) => {
     test.skip(process.platform !== 'win32', 'Native E2E requires Windows WebView2');
     const token = randomUUID();
     const root = path.join(workspace, '.cache/e2e/runs', `${info.workerIndex}-${token}`);
     await mkdir(path.join(root, 'temp'), { recursive: true });
     await writeFile(path.join(root, '.owner'), token);
+    const bundledRoot = process.env.OOOSPLAT_E2E_BUNDLED_ENGINES_ROOT;
+    if (scenario.geometryBundled && bundledRoot) {
+      const identity = await stageBundledResources(root, bundledRoot, process.env.OOOSPLAT_E2E_BUNDLED_MANIFEST_SHA256);
+      await info.attach('bundled-resource-selection', { body: JSON.stringify({ root, ...identity }), contentType: 'application/json' });
+    }
     const { assistanceUnavailable, startupWhileChecking, ...nativeScenario } = scenario;
     await writeFile(path.join(root, 'scenario.json'), JSON.stringify({ ...nativeScenario, allowedOperations: scenario.allowedOperations ?? (scenario.geometry ? [...operations, 'brush:help', 'inference:predict', 'inference:check-predict', ...(scenario.geometryBundled ? ['inference:probe', 'inference:check-probe'] : []), 'colmap:image_undistorter', ...(scenario.geometryCompute ? ['geometry:free_space', 'geometry:votes', 'geometry:check-pair'] : [])] : operations) }, null, 2));
-    const app = new NativeApp(root, token, playwright.chromium, Boolean(scenario.geometry && !assistanceUnavailable));
+    const app = new NativeApp(root, token, playwright.chromium, Boolean(scenario.geometry && !assistanceUnavailable), keepMissingVideos);
     try {
       await app.start(!startupWhileChecking);
       await use(app);

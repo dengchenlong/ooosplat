@@ -1,4 +1,4 @@
-import { Check, ChevronDown, CircleAlert, Cpu, Gpu, LoaderCircle, Minus, Zap } from "lucide-react";
+import { Box, Check, ChevronDown, CircleAlert, Cpu, Gpu, LoaderCircle, Minus, ScanLine, Zap } from "lucide-react";
 import { useCallback, useEffect, useId, useState, type KeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { localizePipelineMessage, useI18n, type TranslationKey } from "../i18n";
@@ -12,14 +12,35 @@ export const deviceSelection = (device: GpuDeviceOption): GpuSelection => ({
   selectionConfidence: device.selectionConfidence,
 });
 
+/** Keep an empty inventory on the same recovery path, without claiming a chip. */
+export function usesAppleSiliconPanel(hardware: HardwareSettingsView | null) {
+  return Boolean(hardware?.appleSilicon && hardware.inventory.devices.length <= 1);
+}
+
+function appleSiliconCandidate(hardware: HardwareSettingsView | null) {
+  const device = hardware?.inventory.devices[0];
+  return device?.localDeviceId.trim() && device.name.trim() ? device : undefined;
+}
+
+function sameSelection(left?: GpuSelection | null, right?: GpuSelection | null) {
+  return left && right && left.localDeviceId === right.localDeviceId && left.deviceKind === right.deviceKind
+    && left.selectionConfidence === right.selectionConfidence;
+}
+
 export function selectedDevice(hardware: HardwareSettingsView | null, selection?: GpuSelection | null) {
-  return selection ? hardware?.inventory.devices.find(device => device.localDeviceId === selection.localDeviceId
-    && device.deviceKind === selection.deviceKind && device.selectionConfidence === selection.selectionConfidence) : undefined;
+  if (!selection) return undefined;
+  if (usesAppleSiliconPanel(hardware)) {
+    const device = appleSiliconCandidate(hardware);
+    return sameSelection(device, selection) ? device : undefined;
+  }
+  return hardware?.inventory.devices.find(device => device.localDeviceId === selection.localDeviceId
+    && device.deviceKind === selection.deviceKind);
 }
 
 export function defaultDevice(hardware: HardwareSettingsView | null) {
-  return selectedDevice(hardware, hardware?.settings.defaultGpu)
-    ?? hardware?.inventory.devices.find(device => device.recommended)
+  if (hardware?.settings.defaultGpu) return selectedDevice(hardware, hardware.settings.defaultGpu);
+  if (usesAppleSiliconPanel(hardware)) return appleSiliconCandidate(hardware);
+  return hardware?.inventory.devices.find(device => device.recommended)
     ?? hardware?.inventory.devices[0];
 }
 
@@ -35,13 +56,50 @@ interface SelectorProps {
   onRefresh?: () => void;
 }
 
+function DeviceRecovery({ disabled, onRefresh, statusId, children }: Pick<SelectorProps, "disabled" | "onRefresh"> & {
+  statusId?: string;
+  children?: ReactNode;
+}) {
+  const { t } = useI18n();
+  return <div className="hardware-device-recovery">
+    <span id={statusId} role="status"><CircleAlert size={15} aria-hidden="true" />{t("geometry.unconfirmed")}</span>
+    {onRefresh && <button type="button" className="hardware-check-again" disabled={disabled} onClick={onRefresh}>{t("geometry.checkAgain")}</button>}
+    {children}
+  </div>;
+}
+
+export function AppleSiliconDevice({ hardware, selection, disabled, onSelect, onRefresh, settings, statusId }: SelectorProps & {
+  settings?: boolean;
+  statusId?: string;
+}) {
+  const { t, formatNumber } = useI18n();
+  const device = settings ? defaultDevice(hardware) : selectedDevice(hardware, selection);
+  const memory = hardware?.appleSilicon?.unifiedMemoryMb;
+  if (!device) {
+    const candidate = appleSiliconCandidate(hardware);
+    return <DeviceRecovery disabled={disabled} onRefresh={onRefresh} statusId={statusId}>
+      {candidate && <button type="button" className="hardware-check-again" disabled={disabled}
+        onClick={() => onSelect(deviceSelection(candidate))}>{t(settings ? "settings.useDefaultGpu" : "gpu.select", { device: candidate.name })}</button>}
+    </DeviceRecovery>;
+  }
+  return <div className="apple-device">
+    <Cpu size={20} strokeWidth={1.75} aria-hidden="true" />
+    <strong>{device.name}</strong>
+    {memory != null && Number.isFinite(memory) && memory > 0 && <small>{t("gpu.unifiedMemory", { value: formatNumber(memory / 1024) })}</small>}
+  </div>;
+}
+
+export function GenerationGpuSelector(props: SelectorProps) {
+  return usesAppleSiliconPanel(props.hardware) ? <AppleSiliconDevice {...props} /> : <GenerationGpuDropdown {...props} />;
+}
+
 const NO_GPUS: GpuDeviceOption[] = [];
 
-export function GenerationGpuSelector({ hardware, selection, disabled, onSelect, onRefresh }: SelectorProps) {
+function GenerationGpuDropdown({ hardware, selection, disabled, onSelect, onRefresh }: SelectorProps) {
   const { t } = useI18n();
   const id = useId();
   const device = selectedDevice(hardware, selection);
-  const unavailable = Boolean(hardware && selection && !device);
+  const unavailable = Boolean(hardware && !device && (selection || !hardware.inventory.devices.length));
   const devices = hardware?.inventory.devices ?? NO_GPUS;
   const blocked = Boolean(disabled || !devices.length);
   const [open, setOpen] = useState(false);
@@ -113,7 +171,7 @@ export function GenerationGpuSelector({ hardware, selection, disabled, onSelect,
         <span className="generation-gpu-check">{device?.localDeviceId === item.localDeviceId && <Check size={15} aria-hidden="true" />}</span>
       </div>)}
     </div>, document.body)}
-    {unavailable && <small className="generation-gpu-warning" role="status">{t("gpu.selectedUnavailable")}</small>}
+    {unavailable && <small className="generation-gpu-warning" role="status">{t("geometry.unconfirmed")}</small>}
     {hardware?.inventory.devices.some(item => item.duplicateModel) && <small className="generation-gpu-warning">{t("gpu.duplicateWarning")}</small>}
     {onRefresh && (!hardware || !device) && <button className="hardware-check-again" type="button" disabled={disabled} onClick={onRefresh}>{t("geometry.checkAgain")}</button>}
   </div>;
@@ -128,16 +186,12 @@ export function GenerationHardwareSection({ children }: { children: ReactNode })
   </section>;
 }
 
-function RecordedGpuSelector({ deviceName }: { deviceName?: string | null }) {
+function RecordedGpuDevice({ deviceName }: { deviceName?: string | null }) {
   const { t } = useI18n();
-  const id = useId();
   return <div className="generation-gpu-selector readonly">
     <Gpu className="generation-gpu-icon" size={20} aria-hidden="true" />
-    <span id={id} className="generation-gpu-label">{t("gpu.generationDevice")}</span>
-    <div className="generation-gpu-trigger" role="group" aria-labelledby={id}>
-      <span className="generation-gpu-value" title={deviceName || undefined}>{deviceName || "—"}</span>
-      <span className="generation-gpu-arrow" aria-hidden="true"><ChevronDown size={15} /></span>
-    </div>
+    <span className="generation-gpu-label">{t("gpu.generationDevice")}</span>
+    <span className="generation-gpu-value" title={deviceName || undefined}>{deviceName || "—"}</span>
   </div>;
 }
 
@@ -170,7 +224,8 @@ function RecordedGeometryState({ observation, deviceName }: { observation?: Geom
   const backend = recordedGeometryBackend(observation);
   const gpu = backend === "gpu" || backend === "mixed";
   const detail = backend === "gpu" && deviceName ? t("geometry.usingGpu", { device: deviceName })
-    : backend === "cpu" ? t("geometry.cpuOnly") : backend === "mixed" ? t("geometry.mixedCompute") : "—";
+    : backend === "cpu" ? t("geometry.cpuOnly") : backend === "mixed"
+      ? t(observation?.inference?.backend === "cpu" ? "geometry.inferenceCpu" : "geometry.computeCpu") : "—";
   return <div className={`acceleration-status ${gpu ? "gpu" : "cpu"}`}>
     <span className="acceleration-icon">{gpu ? <Zap size={17} fill="currentColor" /> : backend === "cpu" ? <Cpu size={17} /> : <Minus size={17} />}</span>
     <span><strong>{backend ? t("geometry.available") : t("geometry.label")}</strong><small>{detail}</small>
@@ -182,9 +237,10 @@ function RecordedGeometryState({ observation, deviceName }: { observation?: Geom
 /** Preserve actual historical computation when it exists. For an unfinished
  * task without such evidence, display the same capability check as the new
  * task page, but only for its bound or explicitly selected continuation GPU. */
-export function HistoricalHardwarePanel({ completed, resolved, status, observation, selector, selectionAcceleration, geometryCapability, normalsOnly, onGeometryRefresh, active }: {
+export function HistoricalHardwarePanel({ completed, resolved, savedSelection, status, observation, selector, selectionAcceleration, geometryCapability, normalsOnly, onGeometryRefresh, active }: {
   completed: boolean;
   resolved?: ResolvedHardwareSummary | null;
+  savedSelection?: GpuSelection | null;
   status?: ColmapAccelerationStatus | null;
   observation?: GeometryRunObservation | null;
   selector?: ReactNode;
@@ -195,20 +251,19 @@ export function HistoricalHardwarePanel({ completed, resolved, status, observati
   active?: boolean;
 }) {
   const editable = !completed && Boolean(selector);
-  const bound = resolved?.selection;
-  const selected = geometryCapability?.selection;
-  const matching = geometryCapability && (editable || !bound || (selected
-    && selected.localDeviceId === bound.localDeviceId && selected.deviceKind === bound.deviceKind
-    && selected.selectionConfidence === bound.selectionConfidence)) ? geometryCapability : null;
-  const recorded = !editable && recordedGeometryBackend(observation);
+  const bound = resolved?.selection ?? savedSelection;
+  const matching = editable || sameSelection(bound, geometryCapability?.selection) ? geometryCapability : null;
   const current = matching?.views?.[normalsOnly ? "normalsOnly" : "full"];
+  const missing = !editable && bound && geometryCapability && (!matching?.deviceName || current?.reason === "unconfirmed");
+  const recorded = !editable && recordedGeometryBackend(observation);
   return <GenerationHardwareSection>
-    {editable ? selector : <RecordedGpuSelector deviceName={resolved?.deviceName ?? matching?.deviceName} />}
+    {editable ? selector : <RecordedGpuDevice deviceName={resolved?.deviceName} />}
+    {!completed && missing && <DeviceRecovery disabled={active} onRefresh={onGeometryRefresh} />}
     {!completed && <div className="generation-hardware-states">
       <RecordedColmapState status={editable ? selectionAcceleration : status} resolved={editable ? undefined : resolved} />
-      {(!recorded && matching) || editable
-        ? <GeometryCapabilityState deviceName={matching?.deviceName} capability={current} checking={matching?.checking ?? false}
-          normalsOnly={normalsOnly} onRefresh={onGeometryRefresh} disabled={active} />
+      {(!recorded && !missing && matching) || editable
+        ? <GeometryCapabilityState deviceName={matching?.deviceName} capability={current} checking={matching?.checking ?? false} modelState={matching?.modelState}
+          normalsOnly={normalsOnly} onRefresh={matching?.deviceName ? onGeometryRefresh : undefined} disabled={active} />
         : <RecordedGeometryState observation={observation} deviceName={resolved?.deviceName} />}
     </div>}
   </GenerationHardwareSection>;
@@ -232,12 +287,27 @@ function ColmapState({ status }: { status: ColmapAccelerationStatus | null }) {
 
 const reasonKeys: Record<NonNullable<GeometryCapabilityStatus["reason"]>, TranslationKey> = {
   resources: "geometry.checkResources", device: "geometry.checkDevice", capacity: "geometry.checkCapacity",
+  unconfirmed: "geometry.unconfirmed",
   start: "geometry.checkStart", output: "geometry.checkOutput", timeout: "geometry.checkTimeoutDetail",
 };
 
-export function GeometryCapabilityState({ deviceName, capability, statusId, normalsOnly, checking = Boolean(deviceName && !capability), onRefresh, disabled }: {
+function mixedInference(capability: GeometryCapabilityStatus) {
+  if (capability.inference) return capability.inference === "webgpu" ? "gpu" : "cpu";
+  if (capability.compute) return capability.compute === "webgpu" ? "cpu" : "gpu";
+  return null;
+}
+
+function modelProblem(state: DeviceGeometryCapability["modelState"]): TranslationKey | null {
+  if (state === "invalid") return "geometry.checkResources";
+  if (state === "notConfigured") return "top.modelNotConfigured";
+  if (state === "incomplete") return "geometry.incomplete";
+  return null;
+}
+
+export function GeometryCapabilityState({ deviceName, capability: result, statusId, normalsOnly, modelState, checking = Boolean(deviceName && !result), onRefresh, disabled }: {
   deviceName?: string | null;
   capability?: GeometryCapabilityStatus | null;
+  modelState?: DeviceGeometryCapability["modelState"];
   statusId?: string;
   normalsOnly?: boolean;
   checking?: boolean;
@@ -245,37 +315,118 @@ export function GeometryCapabilityState({ deviceName, capability, statusId, norm
   disabled?: boolean;
 }) {
   const { t } = useI18n();
+  const capability = !modelState || modelState === "ready" ? result : null;
   const ready = capabilityReady(capability);
-  const warning = capability?.state === "timeout" || capability?.state === "unavailable";
-  const checkingNow = Boolean(deviceName && !capability && checking);
-  const title = !deviceName ? t("geometry.checkPending") : !capability ? t(checkingNow ? "geometry.checking" : "geometry.checkPending")
-    : ready ? t("geometry.available") : capability.state === "timeout" ? t("geometry.checkTimeout") : t("geometry.checkUnavailable");
-  const detail = !deviceName ? t("geometry.checkSelectGpu") : !capability ? (checkingNow ? t("geometry.checkingDetail") : "—")
+  const inference = capability?.state === "mixed" ? mixedInference(capability) : null;
+  const problem = deviceName && modelProblem(modelState);
+  const warning = Boolean(problem) || capability?.state === "timeout" || capability?.state === "unavailable";
+  const checkingNow = Boolean(deviceName && !capability && !problem && (checking || modelState === "checking"));
+  const unconfirmed = capability?.reason === "unconfirmed";
+  const title = checkingNow ? t(modelState === "checking" ? "geometry.checkingResources" : "geometry.checking")
+    : warning ? t(capability?.state === "timeout" ? "geometry.checkTimeout" : "geometry.checkUnavailable")
+    : ready ? t("geometry.available") : t("geometry.checkPending");
+  const detail = unconfirmed ? t("geometry.unconfirmed") : !deviceName ? t("geometry.checkSelectGpu") : problem ? t(problem) : !capability ? "—"
     : capability.state === "gpu" ? t("geometry.usingGpu", { device: deviceName })
-    : capability.state === "cpu" ? t("geometry.cpuOnly") : capability.state === "mixed" ? t("geometry.mixedCompute")
-    : t(reasonKeys[capability.reason ?? "start"]);
+    : capability.state === "cpu" ? t("geometry.willUseCpu") : capability.state === "mixed"
+      ? t(inference === "cpu" ? "geometry.inferenceWillUseCpu" : !normalsOnly && inference === "gpu" ? "geometry.computeWillUseCpu" : "geometry.willUseCpu")
+    : t(capability.reason ? reasonKeys[capability.reason] : "geometry.incomplete");
   return <div id={statusId} className={`acceleration-status ${warning ? "warning" : capability?.state === "gpu" || capability?.state === "mixed" ? "gpu" : "cpu"}`} aria-live="polite">
     <span className="acceleration-icon">{warning ? <CircleAlert size={17} /> : checkingNow ? <LoaderCircle className="spin" size={17} /> : capability?.state === "gpu" || capability?.state === "mixed" ? <Zap size={17} fill="currentColor" /> : <Cpu size={17} />}</span>
     <span><strong>{title}</strong><small>{detail}</small>
       {deviceName && normalsOnly && <small>{t("geometry.normalsOnly")}</small>}
-      {warning && deviceName && onRefresh && <button type="button" className="hardware-check-again" onClick={onRefresh} disabled={disabled}>{t("geometry.checkAgain")}</button>}
+      {(warning || capability?.state === "cpu" || capability?.state === "mixed") && (deviceName || unconfirmed) && onRefresh && <button type="button" className="hardware-check-again" onClick={onRefresh} disabled={disabled}>{t("geometry.checkAgain")}</button>}
     </span>
   </div>;
 }
 
-export function GenerationHardwarePanel({ status, capability, statusId, normalsOnly, checking, ...selector }: SelectorProps & {
+interface HardwarePanelProps extends SelectorProps {
   status: ColmapAccelerationStatus | null;
   capability?: GeometryCapabilityStatus | null;
   statusId: string;
   normalsOnly: boolean;
   checking?: boolean;
-}) {
+  modelState?: DeviceGeometryCapability["modelState"];
+}
+
+function AppleSiliconStages({ status, capability: checked, statusId, normalsOnly, modelState, checking = !checked, disabled, onRefresh }: HardwarePanelProps) {
+  const { t } = useI18n();
+  const capability = !modelState || modelState === "ready" ? checked : null;
+  const colmapUnavailable = status?.reasonCode === "colmapUnavailable" || status?.reasonCode === "probeTimeout"
+    || status?.detectionState === "temporarilyUnavailable";
+  const colmapResult = !status ? t("hardware.checking") : status.reasonCode === "probeTimeout" ? t("hardware.timeout")
+    : colmapUnavailable ? t("common.unavailable") : status.backend.toUpperCase();
+  const inference = capability?.state === "mixed" ? mixedInference(capability) : null;
+  const problem = modelProblem(modelState);
+  const state = problem ? "unavailable" : normalsOnly && capability?.state === "mixed" ? inference : capability?.state;
+  const checkingNow = modelState === "checking" || checking;
+  const warning = state === "unavailable" || state === "timeout";
+  const retry = warning || state === "cpu" || state === "mixed" || state === null;
+  const retryButton = onRefresh && <dd><button type="button" className="hardware-check-again" disabled={disabled} onClick={onRefresh}>{t("geometry.checkAgain")}</button></dd>;
+  let result: string, detail: string | undefined;
+  switch (state) {
+    case "gpu":
+    case "cpu":
+      result = t(state === "gpu" ? "hardware.gpuAvailable" : "hardware.cpuOnly");
+      detail = normalsOnly ? t("hardware.normalsDetail", { backend: state.toUpperCase() })
+        : t(state === "gpu" ? "hardware.gpuDetail" : "hardware.cpuDetail");
+      break;
+    case "mixed":
+      result = inference === "cpu" ? "CPU + GPU" : "GPU + CPU";
+      detail = t(inference === "cpu" ? "hardware.cpuInference" : inference === "gpu" ? "hardware.gpuInference" : "geometry.mixedCompute");
+      break;
+    case "timeout":
+      result = t("hardware.timeout");
+      detail = t("geometry.checkTimeoutDetail");
+      break;
+    case "unavailable":
+      result = t("common.unavailable");
+      detail = t(problem ?? (capability?.reason ? reasonKeys[capability.reason] : "geometry.incomplete"));
+      break;
+    default:
+      result = t(checkingNow ? "hardware.checking" : "hardware.pending");
+      if (checkingNow) detail = t(modelState === "checking" ? "geometry.checkingResources" : "geometry.checking");
+  }
+  return <dl className="apple-hardware-stages">
+    <div aria-live="polite">
+      <dt><ScanLine size={16} strokeWidth={1.75} aria-hidden="true" /><span>{t("hardware.reconstruction")} <small>COLMAP</small></span></dt>
+      <dd className={colmapUnavailable ? "warning" : status?.backend === "gpu" ? "gpu" : undefined}>
+        {!status && <LoaderCircle className="spin" size={14} aria-hidden="true" />}
+        {colmapResult}
+      </dd>
+      {colmapUnavailable && !retry && retryButton}
+    </div>
+    <div>
+      <dt><Box size={16} strokeWidth={1.75} aria-hidden="true" /><span>{t("hardware.training")} <small>Brush</small></span></dt>
+      <dd className="gpu">GPU · Metal</dd>
+    </div>
+    <div id={statusId} aria-live="polite">
+      <dt><Zap size={16} strokeWidth={1.75} aria-hidden="true" /><span>{t("geometry.label")}</span></dt>
+      <dd className={warning ? "warning" : state === "gpu" || state === "mixed" ? "gpu" : undefined}>
+        {warning ? <CircleAlert size={14} aria-hidden="true" /> : !capability && checkingNow && <LoaderCircle className="spin" size={14} aria-hidden="true" />}
+        {result}
+      </dd>
+      {detail && detail !== result && <dd>{detail}</dd>}
+      {retry && retryButton}
+    </div>
+  </dl>;
+}
+
+export function GenerationHardwarePanel(props: HardwarePanelProps) {
+  const { status, capability, statusId, normalsOnly, modelState, checking, ...selector } = props;
   const device = selectedDevice(selector.hardware, selector.selection);
+  if (usesAppleSiliconPanel(selector.hardware)) return <GenerationHardwareSection>
+    {device && capability?.reason === "unconfirmed"
+      ? <DeviceRecovery disabled={selector.disabled} onRefresh={selector.onRefresh} statusId={statusId} />
+      : <>
+        <AppleSiliconDevice {...selector} statusId={statusId} />
+        {device && <AppleSiliconStages {...props} />}
+      </>}
+  </GenerationHardwareSection>;
   return <GenerationHardwareSection>
     <GenerationGpuSelector {...selector} />
     <div className="generation-hardware-states">
       <ColmapState status={status} />
-      <GeometryCapabilityState deviceName={device?.name} capability={capability} checking={checking} statusId={statusId}
+      <GeometryCapabilityState deviceName={device?.name} capability={device ? capability : undefined} checking={checking} modelState={modelState} statusId={statusId}
         normalsOnly={normalsOnly} onRefresh={selector.onRefresh} disabled={selector.disabled} />
     </div>
   </GenerationHardwareSection>;

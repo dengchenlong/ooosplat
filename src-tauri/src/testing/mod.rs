@@ -2,17 +2,18 @@
 //! are unchanged. Only external facts and process execution are substituted.
 mod artifacts;
 mod engine;
+mod gpu;
 pub mod lifecycle;
 
 use crate::{
-    engines::gpu_selection::{BrushDeviceKind, GpuDeviceOption, GpuInventory, SelectionConfidence},
+    engines::gpu_selection::GpuInventory,
     error::{Result, SplatError},
 };
 pub use engine::execute;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
 };
@@ -56,11 +57,23 @@ pub struct InputFixture {
     pub duration: f64,
     #[serde(default)]
     pub timestamps: Vec<f64>,
+    /// Zero-based decoder ordinals overridden only in FFprobe's frame rows.
+    #[serde(default)]
+    pub probe_timestamp_overrides: BTreeMap<usize, ProbeTimestampOverride>,
     #[serde(default)]
     pub reported_frame_count: Option<u64>,
     #[serde(default)]
     pub missing_frames: Vec<u64>,
 }
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum ProbeTimestampOverride {
+    Unavailable,
+    Missing,
+    Seconds { seconds: f64 },
+}
+
 fn default_count() -> u32 {
     30
 }
@@ -85,6 +98,10 @@ pub struct Fault {
     pub outcome: String,
     #[serde(default)]
     pub gate: Option<String>,
+    /// Simulate a bounded CPU capability workload for the deadline case.
+    #[serde(default)]
+    pub cpu_preflight_ms: Option<u64>,
+    pub gpu_probe_ms: Option<u64>,
     #[serde(default)]
     pub registered: Option<usize>,
     #[serde(default)]
@@ -104,6 +121,10 @@ pub struct Scenario {
     pub faults: Vec<Fault>,
     #[serde(default)]
     pub multiple_gpus: bool,
+    #[serde(default)]
+    gpu_adapters: Option<Vec<gpu::Adapter>>,
+    #[serde(default)]
+    gpu_adapters_after_restart: Option<Vec<gpu::Adapter>>,
     /// Explicit, trusted per-device memory for point-limit tests. Unspecified
     /// fixtures retain their historical ordered-adapter behavior.
     #[serde(default)]
@@ -113,11 +134,15 @@ pub struct Scenario {
     #[serde(default)]
     pub shared_json_readers: bool,
     #[serde(default)]
+    pub legacy_brush: bool,
+    #[serde(default)]
     pub geometry: bool,
     #[serde(default)]
     pub geometry_webgpu: bool,
     #[serde(default)]
     pub geometry_bundled: bool,
+    #[serde(default)]
+    pub bundled_brush_quant16_m8: bool,
     #[serde(default)]
     pub geometry_compute: bool,
     #[serde(default)]
@@ -151,10 +176,21 @@ pub struct Invocation {
     pub input_lists: std::collections::BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capability_request: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpu_proof: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webgpu_incompatible: Option<serde_json::Value>,
 }
 pub(super) struct Harness {
     pub root: PathBuf,
     pub scenario: Scenario,
+    adapters: Vec<gpu::Adapter>,
     pub calls: Mutex<Vec<Invocation>>,
     pub released: Mutex<BTreeSet<String>>,
     pub pending: Mutex<BTreeSet<String>>,
@@ -266,6 +302,11 @@ pub async fn publication_checkpoint(path: &Path, phase: &str) -> Result<()> {
             scope: lifecycle::scope(path, None).unwrap_or_default(),
             input_lists: Default::default(),
             capability_request: None,
+            gpu_proof: Vec::new(),
+            started_at_ms: None,
+            finished_at_ms: None,
+            exit_code: None,
+            webgpu_incompatible: None,
         });
         save_evidence(&h.root.join("invocations.json"), &*calls)?;
         (sequence, fault)
@@ -313,6 +354,25 @@ pub fn geometry_manifest() -> Option<PathBuf> {
         .filter(|h| h.scenario.geometry)
         .map(|h| h.root.join("engines/geometry/resources.json"))
 }
+
+pub(crate) async fn before_geometry_model_health(refresh: bool) {
+    if HARNESS.get().is_some_and(|h| {
+        h.scenario
+            .barriers
+            .iter()
+            .any(|rule| rule.operation == lifecycle::GEOMETRY_MODEL_HEALTH)
+    }) {
+        lifecycle::at_scope(
+            lifecycle::Scope::default(),
+            lifecycle::GEOMETRY_MODEL_HEALTH,
+            "entered",
+            json!({ "refresh": refresh }),
+        )
+        .await
+        .expect("E2E geometry resource barrier failed");
+    }
+}
+
 /// The ordinary no-engine E2E scenarios own a deterministic mock model rather
 /// than the distributable MoGe weights. Recheck its actual bytes and identity
 /// when the host decides whether an inference failure is safe to isolate.
@@ -458,6 +518,21 @@ pub fn initialize() -> Result<()> {
     {
         return Err(invalid("empty or oversized scenario"));
     }
+    for fault in &scenario.faults {
+        for (delay, operation, limit) in [
+            (fault.cpu_preflight_ms, "inference:check-predict", 30_000),
+            (fault.gpu_probe_ms, "inference:check-probe", 5_000),
+        ] {
+            if delay.is_some_and(|millis| {
+                fault.operation != operation
+                    || fault.outcome != "success"
+                    || fault.gate.is_some()
+                    || !(1..=limit).contains(&millis)
+            }) {
+                return Err(invalid("invalid timed capability fixture"));
+            }
+        }
+    }
     let mut calls: Vec<Invocation> = match std::fs::read(root.join("invocations.json")) {
         Ok(bytes) => serde_json::from_slice(&bytes)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -471,9 +546,14 @@ pub fn initialize() -> Result<()> {
         }
         save_evidence(&root.join("invocations.json"), &calls)?;
     }
+    let adapters = gpu::adapters(
+        &scenario,
+        calls.iter().any(|call| call.scope.task_id.is_some()),
+    )?;
     let harness = Harness {
         root,
         scenario,
+        adapters,
         calls: Mutex::new(calls),
         released: Mutex::default(),
         pending: Mutex::default(),
@@ -491,58 +571,37 @@ pub fn initialize() -> Result<()> {
 
 pub fn inventory() -> Result<GpuInventory> {
     let h = host()?;
-    let devices = (0..if h.scenario.multiple_gpus { 2 } else { 1 })
-        .map(|index| GpuDeviceOption {
-            local_device_id: format!("e2e-gpu-{index}"),
-            name: format!("E2E GPU {index}"),
-            vendor: if h.scenario.cpu_colmap {
-                "Intel"
-            } else {
-                "NVIDIA"
-            }
-            .into(),
-            device_kind: BrushDeviceKind::DiscreteGpu,
-            adapter_index: index,
-            total_memory_mb: h
-                .scenario
-                .gpu_memory_mib
-                .as_ref()
-                .and_then(|memory| memory.get(index).copied())
-                .unwrap_or(Some(8192)),
-            driver: Some("600.00".into()),
-            compute_capability: Some("8.6".into()),
-            colmap_compatible: !h.scenario.cpu_colmap,
-            colmap_gpu_index: (!h.scenario.cpu_colmap).then_some(index as u32),
-            recommended: index == 0,
-            selection_confidence: if h.scenario.geometry_webgpu
-                || h.scenario.geometry_bundled
-                || h.scenario.gpu_memory_mib.is_some()
-            {
-                SelectionConfidence::UniqueModel
-            } else {
-                SelectionConfidence::Ordered
-            },
-            duplicate_model: false,
-            geometry_adapter: h.scenario.geometry_compute.then(|| {
-                ooo_splat_inference::geometry_job::AdapterBinding {
-                    name: format!("E2E GPU {index}"),
-                    vendor_id: 0x10de,
-                    device_id: 1,
-                    kind: "DiscreteGpu".into(),
-                    backend: "Vulkan".into(),
-                    pci_bus_id: Some(format!("0000:{index:02x}:00.0")),
-                }
-            }),
-        })
+    let mut devices: Vec<_> = h
+        .adapters
+        .iter()
+        .filter_map(|adapter| adapter.inventory_device(&h.scenario))
         .collect();
+    let names: Vec<_> = devices.iter().map(|device| device.name.clone()).collect();
+    for device in &mut devices {
+        device.duplicate_model = names.iter().filter(|name| *name == &device.name).count() > 1;
+    }
+    let recommended_device_id = devices
+        .iter()
+        .find(|device| device.recommended)
+        .map(|device| device.local_device_id.clone());
     Ok(GpuInventory {
         devices,
-        recommended_device_id: Some("e2e-gpu-0".into()),
+        recommended_device_id,
+        single_render_device: h.adapters.len() == 1,
     })
 }
 pub fn acceleration() -> Result<crate::engines::ColmapAccelerationStatus> {
     use crate::engines::health::*;
-    let d = inventory()?.devices.remove(0);
+    let mut devices = inventory()?.devices;
+    let nvidia_count = devices
+        .iter()
+        .filter(|device| device.colmap_compatible)
+        .count();
+    let default = devices
+        .iter()
+        .position(|device| device.recommended)
+        .unwrap_or(0);
+    let d = devices.remove(default);
     Ok(ColmapAccelerationStatus {
         backend: if d.colmap_compatible {
             ColmapBackend::Gpu
@@ -557,7 +616,7 @@ pub fn acceleration() -> Result<crate::engines::ColmapAccelerationStatus> {
         },
         reason: "E2E simulated hardware; not a hardware validation".into(),
         device: d.colmap_compatible.then(|| GpuDeviceInfo {
-            index: 0,
+            index: d.colmap_gpu_index.unwrap_or(0),
             name: d.name,
             driver_version: "600.00".into(),
             compute_capability: "8.6".into(),
@@ -567,7 +626,7 @@ pub fn acceleration() -> Result<crate::engines::ColmapAccelerationStatus> {
             minimum_driver_version: "580.00".into(),
             minimum_compute_capability: "7.5".into(),
         },
-        detected_nvidia_device_count: usize::from(d.colmap_compatible),
+        detected_nvidia_device_count: nvidia_count,
     })
 }
 pub fn health(paths: &crate::engines::EnginePaths) -> Result<Vec<crate::engines::EngineStatus>> {
@@ -601,6 +660,17 @@ pub fn health(paths: &crate::engines::EnginePaths) -> Result<Vec<crate::engines:
     .collect()
 }
 
+// Measure the isolated executable itself, independently of the observed
+// help calls. Report I/O errors as unknown, distinct from a volume without USN.
+fn brush_change_identity_available(root: &Path) -> Option<bool> {
+    let brush = crate::engines::EnginePaths::from_root(root.join("engines")).brush;
+    let path = safe_path(root, &brush).ok()?;
+    let metadata = path.metadata().ok().filter(|m| m.is_file())?;
+    crate::pipeline::artifacts::file_change_identity(&path, &metadata)
+        .ok()
+        .map(|identity| identity.is_some())
+}
+
 #[tauri::command]
 pub async fn e2e_snapshot(
     tasks: tauri::State<'_, crate::tasks::TaskService>,
@@ -632,7 +702,9 @@ pub async fn e2e_snapshot(
         }
     }
     Ok(
-        json!({"scenario":h.scenario.name,"root":h.root,"inputs":h.scenario.inputs.iter().map(|i|h.root.join("fixtures").join(&i.name)).collect::<Vec<_>>(),"calls":*h.calls.lock().unwrap(),"pending":*h.pending.lock().unwrap(),"tasks":tasks,"projects":projects,"lifecycle":lifecycle::snapshot(h)}),
+        json!({"scenario":h.scenario.name,"root":h.root,"inputs":h.scenario.inputs.iter().map(|i|h.root.join("fixtures").join(&i.name)).collect::<Vec<_>>(),
+            "brushChangeIdentityAvailable":brush_change_identity_available(&h.root),
+            "calls":*h.calls.lock().unwrap(),"pending":*h.pending.lock().unwrap(),"tasks":tasks,"projects":projects,"lifecycle":lifecycle::snapshot(h)}),
     )
 }
 #[tauri::command]

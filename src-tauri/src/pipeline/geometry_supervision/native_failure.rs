@@ -42,6 +42,7 @@ pub(in crate::pipeline) enum ProbeResult {
 
 #[derive(Default)]
 pub(super) struct Evidence {
+    pub(super) progress: Option<preflight::Progress>,
     unstaged_probe: bool,
     next: usize,
     open: Option<NativeStage>,
@@ -53,13 +54,27 @@ pub(super) struct Evidence {
     dxc: bool,
     factory: bool,
     selected: bool,
+    pub(super) count: Option<u32>,
+    receipt_count: Option<u32>,
+    binding: Option<inference::WebGpuBinding>,
+    platform: Option<NativePlatform>,
+    expected: Option<String>,
+    dispatched: bool,
+    pending_dispatch: Option<ProcessUpdate>,
     qualified: Option<String>,
 }
 
 impl Evidence {
-    pub(super) fn for_probe(d3d12: bool) -> Self {
+    pub(super) fn for_model(name: &str) -> Self {
         Self {
-            unstaged_probe: !d3d12,
+            expected: Some(name.to_owned()),
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn for_probe(staged: bool) -> Self {
+        Self {
+            unstaged_probe: !staged,
             ..Self::default()
         }
     }
@@ -99,6 +114,13 @@ impl Evidence {
                     "identity mismatch",
                     "source changed",
                     "resource manifest",
+                    "geometryiofailure",
+                    "resource hash",
+                    "resource identity",
+                    "asset hash",
+                    "asset digest",
+                    "unexpected eof",
+                    "failed to write",
                     "hash mismatch",
                     "sha256 mismatch",
                     "checksum mismatch",
@@ -110,7 +132,7 @@ impl Evidence {
                 .iter()
                 .any(|needle| s.contains(needle))
             {
-                self.operational = Some(line.chars().take(2048).collect());
+                self.operational = Some(redacted_failure_line(line));
             }
             if self.memory.is_none()
                 && [
@@ -127,7 +149,7 @@ impl Evidence {
                 .iter()
                 .any(|needle| s.contains(needle))
             {
-                self.memory = Some(line.chars().take(2048).collect());
+                self.memory = Some(redacted_failure_line(line));
             }
             self.queue_oom |= s.contains("createcommandqueue")
                 && (s.contains("e_outofmemory") || s.contains("0x8007000e"));
@@ -136,10 +158,60 @@ impl Evidence {
             self.factory |= s.contains("devicefactory")
                 && (s.contains("e_nointerface") || s.contains("0x80004002"));
             if let inference::Device::WebGpu { index } = device {
-                self.selected |= line.contains(&format!(
-                    "WebGPU EP selected physical adapter index {index} of "
-                ));
+                if let Some(count) = s
+                    .split_once("is out of range; dawn enumerated ")
+                    .and_then(|(_, tail)| tail.split_whitespace().next()?.parse::<u32>().ok())
+                {
+                    if index >= count && self.count.is_none_or(|n| n == count) && !self.selected {
+                        self.count = Some(count);
+                    } else {
+                        self.invalid = true;
+                    }
+                }
+                if let Some((_, tail)) =
+                    line.split_once("WebGPU EP selected physical adapter index ")
+                {
+                    let record = tail.split_once(" of ").and_then(|(slot, end)| {
+                        Some((
+                            slot.parse::<u32>().ok()?,
+                            end.split(|c: char| !c.is_ascii_digit())
+                                .next()?
+                                .parse::<u32>()
+                                .ok()?,
+                        ))
+                    });
+                    match record {
+                        Some((slot, count))
+                            if slot == index
+                                && index < count
+                                && self.count.is_none_or(|n| n == count) =>
+                        {
+                            self.selected = true;
+                            self.count = Some(count);
+                        }
+                        _ => self.invalid = true,
+                    }
+                }
             }
+            return;
+        }
+        if !probe && line.contains("backendVerified") {
+            let valid = serde_json::from_str::<serde_json::Value>(line).is_ok_and(|m| {
+                matches!(device, inference::Device::WebGpu { .. })
+                    && m["event"] == "backendVerified"
+                    && m["provider"] == "WebGPU"
+                    && m["version"] == inference::PROTOCOL_VERSION
+                    && m["jobId"] == job
+                    && m["gpuComputeNodes"].as_u64().is_some_and(|n| n > 0)
+                    && self.expected.as_ref().is_none_or(|name| {
+                        m["adapter"]
+                            .as_str()
+                            .is_some_and(|got| crate::engines::gpu_selection::same_model(got, name))
+                    })
+                    && self.matches_binding(&m)
+            });
+            self.invalid |= !valid || self.dispatched || self.failed;
+            self.dispatched = valid;
             return;
         }
         if probe && line.contains("adapterQualified") {
@@ -151,9 +223,10 @@ impl Evidence {
                 (m["event"] == "adapterQualified"
                     && m["version"] == inference::PROTOCOL_VERSION
                     && m["jobId"] == job
-                    && m["index"] == index)
-                    .then(|| m["adapter"].as_str())
-                    .flatten()
+                    && m["index"] == index
+                    && self.matches_binding(m))
+                .then(|| m["adapter"].as_str())
+                .flatten()
             });
             match name.filter(|n| !n.is_empty() && n.len() <= 160) {
                 Some(name)
@@ -161,7 +234,16 @@ impl Evidence {
                         && (self.next == 4
                             || (self.unstaged_probe && self.next == 0 && self.open.is_none())) =>
                 {
-                    self.qualified = Some(name.into())
+                    self.qualified = Some(name.into());
+                    if let Some(progress) = &self.progress {
+                        if self
+                            .expected
+                            .as_deref()
+                            .is_some_and(|expected| self.qualified(expected))
+                        {
+                            progress.advance(9, 0, "adapter_qualified");
+                        }
+                    }
                 }
                 _ => self.invalid = true,
             }
@@ -186,7 +268,12 @@ impl Evidence {
         if !probe {
             // Actual inference emits a single failure marker only. Per-image
             // enter/return events are reserved for the bounded adapter probe.
-            if !self.failed && msg.phase == NativePhase::Failed && msg.stage != NativeStage::MatMul
+            if !self.failed
+                && msg.phase == NativePhase::Failed
+                && (msg.stage != NativeStage::MatMul
+                    || (self.binding.is_some()
+                        && !self.dispatched
+                        && matches!(device, inference::Device::WebGpu { .. })))
             {
                 self.failed = true;
             } else {
@@ -213,13 +300,116 @@ impl Evidence {
             }
             _ => self.invalid = true,
         }
+        if !self.invalid && !self.failed && !self.operational_error() {
+            if let Some(progress) = &self.progress {
+                let order = (self.next * 2 + usize::from(self.open.is_some())) as u8;
+                let label = match msg.stage {
+                    NativeStage::Provider => "probe_provider",
+                    NativeStage::Device => "probe_device",
+                    NativeStage::Session => "probe_session",
+                    NativeStage::MatMul => "probe_matmul",
+                    NativeStage::Prediction => return,
+                };
+                progress.advance(order, 0, label);
+            }
+        }
+    }
+
+    fn matches_binding(&mut self, m: &serde_json::Value) -> bool {
+        let Some(b) = self.binding.as_ref() else {
+            return self.platform.is_none();
+        };
+        if m["index"] != b.adapter_index || !m["gpuComputeNodes"].as_u64().is_some_and(|n| n > 0) {
+            return false;
+        }
+        let Some(platform) = self.platform else {
+            return m["bindingEvidence"] == "processNode"
+                && m["adapterPciBusId"]
+                    .as_str()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(&b.pci_bus_id));
+        };
+        let Some(count) = m["dawnAdapterCount"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+        else {
+            return false;
+        };
+        if m["provider"] != "WebGPU"
+            || m["dawnBackend"] != platform.backend()
+            || !self
+                .expected
+                .as_ref()
+                .is_some_and(|name| m["adapter"] == *name)
+            || b.adapter_index >= count
+            || b.adapter_index >= PROBE_ADAPTER_LIMIT
+            || self.count.is_some_and(|n| n != count)
+        {
+            return false;
+        }
+        // Only stderr can bound the search. Both pipes must agree before a
+        // qualification or model dispatch can be consumed.
+        self.receipt_count = Some(count);
+        match platform {
+            NativePlatform::Linux => {
+                b.registry_id.is_none()
+                    && b.vendor_id != 0
+                    && b.device_id != 0
+                    && inference::native_adapter::pci_address(&b.pci_bus_id).as_ref()
+                        == Some(&b.pci_bus_id)
+                    && m.get("adapterRegistryId").is_none()
+                    && m["adapterPciBusId"] == b.pci_bus_id
+                    && m["vendorId"] == b.vendor_id
+                    && m["deviceId"] == b.device_id
+                    && (m["bindingEvidence"] == "drmEngine"
+                        || (m["bindingEvidence"] == "drmAllocation" && count == 1))
+            }
+            NativePlatform::Apple => {
+                b.pci_bus_id.is_empty()
+                    && b.vendor_id == 0
+                    && b.device_id == 0
+                    && b.registry_id
+                        .is_some_and(|id| id != 0 && m["adapterRegistryId"] == id)
+                    && m.get("adapterPciBusId").is_none()
+                    && m.get("vendorId").is_none()
+                    && m.get("deviceId").is_none()
+                    && m["bindingEvidence"] == "metalAllocation"
+                    && count == 1
+            }
+        }
+    }
+
+    pub(super) fn model_verified(&self) -> bool {
+        self.dispatched
+            && !self.invalid
+            && !self.failed
+            && self.operational.is_none()
+            && (self.platform.is_none() || (self.selected && self.count == self.receipt_count))
+    }
+
+    pub(super) fn operational_error(&self) -> bool {
+        self.operational.is_some()
+    }
+
+    pub(super) fn check_metal_execution(&self) -> Result<()> {
+        if self.operational_error() || self.invalid {
+            return Err(geometry::invalid(
+                "Metal inference resource, I/O or identity failure",
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn qualified(&self, name: &str) -> bool {
         !self.invalid
             && !self.failed
             && self.open.is_none()
-            && self.qualified.as_deref() == Some(name)
+            && self.operational.is_none()
+            && (self.binding.is_none() || self.selected)
+            && (self.platform.is_none() || self.count == self.receipt_count)
+            && self
+                .qualified
+                .as_deref()
+                .is_some_and(|observed| crate::engines::gpu_selection::same_model(name, observed))
     }
 
     pub(super) fn observer(
@@ -228,13 +418,40 @@ impl Evidence {
         probe: bool,
         inner: Option<ProcessObserver>,
     ) -> ProcessObserver {
-        let (shared, job, device) = (shared.clone(), request.job_id.clone(), request.device);
+        let device = execution_device(request);
+        let (shared, job) = (shared.clone(), request.job_id.clone());
+        {
+            let mut evidence = shared.lock().unwrap_or_else(|e| e.into_inner());
+            evidence.binding = request.webgpu_binding.clone();
+            if evidence.binding.is_some() {
+                evidence.platform = NativePlatform::current();
+            }
+            if request.expected_adapter.is_some() {
+                evidence.expected = request.expected_adapter.clone();
+            }
+        }
         Arc::new(move |update| {
-            shared
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .observe(&update, &job, device, probe);
+            let pending = {
+                let mut evidence = shared.lock().unwrap_or_else(|p| p.into_inner());
+                evidence.observe(&update, &job, device, probe);
+                if matches!(&update,ProcessUpdate::Line{line,..} if line.contains("backendVerified"))
+                    && !evidence.model_verified()
+                {
+                    if evidence.platform.is_some() && evidence.dispatched && !evidence.invalid {
+                        evidence.pending_dispatch = Some(update);
+                    }
+                    return;
+                }
+                if evidence.model_verified() {
+                    evidence.pending_dispatch.take()
+                } else {
+                    None
+                }
+            };
             if let Some(inner) = &inner {
+                if let Some(dispatch) = pending {
+                    inner(dispatch);
+                }
                 inner(update);
             }
         })
@@ -335,11 +552,294 @@ impl Evidence {
     }
 }
 
+pub(super) fn execution_device(request: &inference::Request) -> inference::Device {
+    request
+        .webgpu_binding
+        .as_ref()
+        .map_or(request.device, |b| inference::Device::WebGpu {
+            index: b.adapter_index,
+        })
+}
+
+fn redacted_failure_line(line: &str) -> String {
+    if crate::process::private_adapter_line(line) {
+        "GPU worker failed".into()
+    } else {
+        line.chars().take(2048).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::process::{ProcessOutput, ProcessTermination};
     const GPU: inference::Device = inference::Device::WebGpu { index: 2 };
+
+    #[test]
+    fn selected_index_and_out_of_range_both_bound_the_search() {
+        let mut e = Evidence::for_probe(true);
+        observe(
+            &mut e,
+            ProcessStream::Stderr,
+            "adapterIndex 2 is out of range; Dawn enumerated 2 adapters",
+        );
+        assert_eq!(e.count, Some(2));
+        assert!(!e.qualified("A"));
+        let mut e = Evidence::for_probe(true);
+        observe(
+            &mut e,
+            ProcessStream::Stderr,
+            "WebGPU EP selected physical adapter index 2 of 3",
+        );
+        assert_eq!(e.count, Some(3));
+        observe(
+            &mut e,
+            ProcessStream::Stderr,
+            "WebGPU EP selected physical adapter index 2 of 4",
+        );
+        assert!(e.invalid);
+    }
+
+    #[test]
+    fn adapter_proof_cannot_replace_model_dispatch_or_bind_another_worker() {
+        let adapter = inference::PhysicalAdapter {
+            pci_bus_id: "0000:01:00.0".into(),
+            ..Default::default()
+        };
+        let receipt = serde_json::json!({"version":inference::PROTOCOL_VERSION, "event":"backendVerified",
+            "jobId":"this-job","provider":"WebGPU","adapter":"A","bindingEvidence":"processNode",
+            "adapterPciBusId":adapter.pci_bus_id,"index":2,"gpuComputeNodes":17});
+        let model = |value: &serde_json::Value| {
+            let mut e = Evidence::for_model("A");
+            e.binding = Some(adapter.binding(2));
+            e.observe(
+                &ProcessUpdate::Line {
+                    stream: ProcessStream::Stdout,
+                    line: value.to_string(),
+                },
+                "this-job",
+                GPU,
+                false,
+            );
+            e.model_verified()
+        };
+        let mut qualification = receipt.clone();
+        qualification["event"] = "adapterQualified".into();
+        assert!(!model(&qualification));
+        let mut probe = Evidence {
+            binding: Some(adapter.binding(2)),
+            next: 4,
+            ..Default::default()
+        };
+        observe(
+            &mut probe,
+            ProcessStream::Stderr,
+            "WebGPU EP selected physical adapter index 2 of 3",
+        );
+        observe(
+            &mut probe,
+            ProcessStream::Stdout,
+            &qualification.to_string(),
+        );
+        assert!(probe.qualified("A"));
+        assert!(!probe.model_verified());
+        assert!(model(&receipt));
+        for (field, wrong) in [
+            ("jobId", "other".into()),
+            ("index", 3.into()),
+            ("gpuComputeNodes", 0.into()),
+            ("adapterPciBusId", "0000:02:00.0".into()),
+            ("adapter", "B".into()),
+            ("bindingEvidence", "memory".into()),
+        ] {
+            let mut changed = receipt.clone();
+            changed[field] = wrong;
+            assert!(!model(&changed), "{field}");
+        }
+    }
+
+    #[test]
+    fn native_qualification_and_model_require_matching_session_proofs_in_either_pipe_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let linux = inference::PhysicalAdapter {
+            name: "Twin GPU".into(),
+            vendor_id: 0x1002,
+            device_id: 1234,
+            pci_bus_id: "0001:02:00.0".into(),
+            ..Default::default()
+        };
+        let apple = inference::PhysicalAdapter {
+            name: "Apple M4".into(),
+            registry_id: Some(1_u64 << 55 | 3),
+            ..Default::default()
+        };
+        for (platform, gpu, index, count, proof) in [
+            (NativePlatform::Linux, &linux, 2, 3, "drmEngine"),
+            (NativePlatform::Linux, &linux, 0, 1, "drmAllocation"),
+            (NativePlatform::Apple, &apple, 0, 1, "metalAllocation"),
+        ] {
+            let execution = inference::Device::WebGpu { index };
+            let request = inference::Request {
+                version: 1,
+                job_id: "job".into(),
+                resource_manifest: "manifest".into(),
+                resource_sha256: "sha".into(),
+                model_id: inference::MOGE2_MODEL_ID.into(),
+                device: inference::Device::WebGpu { index: 4 },
+                webgpu_binding: Some(gpu.binding(index)),
+                expected_adapter: Some(gpu.name.clone()),
+                input_root: "images".into(),
+                output_root: "maps".into(),
+                model: inference::ModelRequest::Moge2 {
+                    images: vec![],
+                    normals: true,
+                },
+            };
+            for probe in [true, false] {
+                let mut receipt = serde_json::json!({
+                    "version":1, "jobId":"job", "adapter":gpu.name, "index":index,
+                    "event": if probe { "adapterQualified" } else { "backendVerified" },
+                    "gpuComputeNodes":7, "provider":"WebGPU", "bindingEvidence":proof,
+                    "dawnAdapterCount":count, "dawnBackend":platform.backend()
+                });
+                if platform == NativePlatform::Apple {
+                    receipt["adapterRegistryId"] = gpu.registry_id.unwrap().into();
+                } else {
+                    receipt["adapterPciBusId"] = gpu.pci_bus_id.clone().into();
+                    receipt["vendorId"] = gpu.vendor_id.into();
+                    receipt["deviceId"] = gpu.device_id.into();
+                }
+                let accept = |message: &serde_json::Value,
+                              first: bool,
+                              observed: Option<u32>,
+                              stages: bool| {
+                    let state = Arc::new(Mutex::new(Evidence::default()));
+                    let forwarded = Arc::new(AtomicUsize::new(0));
+                    let seen = forwarded.clone();
+                    let observer = Evidence::observer(
+                        &state,
+                        &request,
+                        probe,
+                        Some(Arc::new(move |event| {
+                            if matches!(event,ProcessUpdate::Line{line,..} if line.contains("backendVerified"))
+                            {
+                                seen.fetch_add(1, Ordering::Relaxed);
+                            }
+                        })),
+                    );
+                    state.lock().unwrap().platform = Some(platform);
+                    let emit = |stream, line| observer(ProcessUpdate::Line { stream, line });
+                    if probe && stages {
+                        for stage in [
+                            NativeStage::Provider,
+                            NativeStage::Device,
+                            NativeStage::Session,
+                            NativeStage::MatMul,
+                        ] {
+                            for phase in [NativePhase::Enter, NativePhase::Returned] {
+                                emit(
+                                    ProcessStream::Stdout,
+                                    serde_json::to_string(&NativeEvent {
+                                        version: 1,
+                                        job_id: "job",
+                                        device: execution,
+                                        event: "probeNative",
+                                        stage,
+                                        phase,
+                                    })
+                                    .unwrap(),
+                                );
+                            }
+                        }
+                    }
+                    let selection = || {
+                        if let Some(n) = observed {
+                            emit(
+                                ProcessStream::Stderr,
+                                format!("WebGPU EP selected physical adapter index {index} of {n}"),
+                            );
+                        }
+                    };
+                    if !first {
+                        selection();
+                    }
+                    emit(ProcessStream::Stdout, message.to_string());
+                    if first {
+                        selection();
+                    }
+                    let state = state.lock().unwrap();
+                    if probe {
+                        assert!(!state.model_verified());
+                        state.qualified(&gpu.name)
+                    } else {
+                        assert_eq!(
+                            forwarded.load(Ordering::Relaxed),
+                            usize::from(state.model_verified())
+                        );
+                        state.model_verified()
+                    }
+                };
+                for first in [true, false] {
+                    assert!(accept(&receipt, first, Some(count), true));
+                    assert!(!accept(&receipt, first, None, true));
+                    assert!(!accept(&receipt, first, Some(count + 1), true));
+                }
+                if probe {
+                    assert!(!accept(&receipt, true, Some(count), false));
+                }
+                for (key, value) in [
+                    ("index", 4.into()),
+                    ("jobId", "another".into()),
+                    ("provider", "CPU".into()),
+                    ("gpuComputeNodes", 0.into()),
+                    ("dawnBackend", "D3D12".into()),
+                    ("bindingEvidence", "processNode".into()),
+                    ("adapterRegistryId", 5.into()),
+                    ("adapterPciBusId", "0000:02:00.0".into()),
+                    ("vendorId", 99.into()),
+                    ("deviceId", 99.into()),
+                    ("dawnAdapterCount", serde_json::Value::Null),
+                ] {
+                    let mut wrong = receipt.clone();
+                    wrong[key] = value;
+                    assert!(!accept(&wrong, true, Some(count), true), "{key} {proof}");
+                }
+                if count == 1 {
+                    receipt["dawnAdapterCount"] = 2.into();
+                    assert!(!accept(&receipt, false, Some(2), true));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn formal_synthetic_failure_is_bound_to_the_executing_slot_and_job() {
+        let binding = inference::PhysicalAdapter::default().binding(2);
+        let marker = serde_json::json!({"event":"mogeNative","version":inference::PROTOCOL_VERSION,
+            "jobId":"bound","device":GPU,"stage":NativeStage::MatMul,"phase":NativePhase::Failed});
+        for (job, device, bound, valid) in [
+            ("bound", GPU, true, true),
+            ("other", GPU, true, false),
+            ("bound", inference::Device::WebGpu { index: 0 }, true, false),
+            ("bound", GPU, false, false),
+        ] {
+            let mut e = Evidence {
+                binding: bound.then_some(binding.clone()),
+                ..Default::default()
+            };
+            e.observe(
+                &ProcessUpdate::Line {
+                    stream: ProcessStream::Stdout,
+                    line: marker.to_string(),
+                },
+                job,
+                device,
+                false,
+            );
+            assert_eq!(e.failed && !e.invalid, valid);
+            assert!(!e.model_verified());
+        }
+    }
     fn output(code: u32) -> ProcessOutput {
         ProcessOutput {
             success: false,
@@ -505,6 +1005,66 @@ mod tests {
             assert_eq!(facts.qualified("physical GPU"), expected);
             assert!(!facts.qualified("other GPU"));
         }
+    }
+
+    #[test]
+    fn metal_execution_rejects_a_conflicting_identity_or_io_before_isolation() {
+        let gpu = inference::PhysicalAdapter {
+            name: "Apple M1".into(),
+            registry_id: Some(0x123456789),
+            ..Default::default()
+        };
+        let request = inference::Request {
+            version: inference::PROTOCOL_VERSION,
+            job_id: uuid::Uuid::new_v4().to_string(),
+            resource_manifest: "manifest".into(),
+            resource_sha256: "a".repeat(64),
+            model_id: inference::MOGE2_MODEL_ID.into(),
+            device: inference::Device::WebGpu { index: 0 },
+            webgpu_binding: Some(gpu.binding(0)),
+            expected_adapter: Some(gpu.name.clone()),
+            input_root: "images".into(),
+            output_root: "maps".into(),
+            model: inference::ModelRequest::Moge2 {
+                images: vec![],
+                normals: true,
+            },
+        };
+        let receipt = serde_json::json!({
+            "version": request.version, "jobId": request.job_id, "event": "backendVerified",
+            "adapter": gpu.name, "index": 0, "gpuComputeNodes": 7, "provider": "WebGPU",
+            "dawnBackend": "Metal", "dawnAdapterCount": 1, "bindingEvidence": "metalAllocation",
+            "adapterRegistryId": gpu.registry_id.unwrap(),
+        });
+        let execute = |message: &serde_json::Value, io: bool| {
+            let state = Arc::new(Mutex::new(Evidence::default()));
+            let observer = Evidence::observer(&state, &request, false, None);
+            state.lock().unwrap().platform = Some(NativePlatform::Apple);
+            observer(ProcessUpdate::Line {
+                stream: ProcessStream::Stderr,
+                line: "WebGPU EP selected physical adapter index 0 of 1".into(),
+            });
+            observer(ProcessUpdate::Line {
+                stream: ProcessStream::Stdout,
+                line: message.to_string(),
+            });
+            if io {
+                observer(ProcessUpdate::Line {
+                    stream: ProcessStream::Stderr,
+                    line: "inference_failed: permission denied".into(),
+                });
+            }
+            let evidence = state.lock().unwrap();
+            (
+                evidence.model_verified(),
+                evidence.check_metal_execution().is_ok(),
+            )
+        };
+        assert_eq!(execute(&receipt, false), (true, true));
+        assert_eq!(execute(&receipt, true), (false, false));
+        let mut stale = receipt;
+        stale["jobId"] = uuid::Uuid::new_v4().to_string().into();
+        assert_eq!(execute(&stale, false), (false, false));
     }
 
     #[test]

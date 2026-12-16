@@ -3,8 +3,14 @@ use crate::process::{
     ProcessObserver, ProcessOutput, ProcessSpec, ProcessStream, ProcessTermination, ProcessUpdate,
 };
 use sha2::{Digest, Sha256};
+use std::time::{Duration, Instant};
 use std::{ffi::OsString, io::Write};
 use tokio_util::sync::CancellationToken;
+
+fn clock_ms() -> u64 {
+    static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+    START.elapsed().as_millis() as u64
+}
 
 pub(super) fn argument<'a>(args: &'a [String], key: &str) -> Result<&'a str> {
     args.iter()
@@ -13,6 +19,55 @@ pub(super) fn argument<'a>(args: &'a [String], key: &str) -> Result<&'a str> {
         .map(String::as_str)
         .ok_or_else(|| invalid(format!("missing {key}")))
 }
+
+fn locked_bundled_brush_quant16_m8(
+    enabled: bool,
+    legacy: bool,
+    manifest: &Value,
+    actual_sha256: &str,
+) -> bool {
+    if !enabled
+        || legacy
+        || actual_sha256.len() != 64
+        || !actual_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return false;
+    }
+    let Some(entries) = manifest["engines"].as_array() else {
+        return false;
+    };
+    let mut brushes = entries.iter().filter(|entry| entry["name"] == "Brush");
+    let Some(brush) = brushes.next() else {
+        return false;
+    };
+    brushes.next().is_none()
+        && brush["target"] == "x86_64-pc-windows-msvc"
+        && brush["version"] == "1.3.0"
+        && brush["releaseTag"] == "ooo-v1.3.0"
+        && brush["runtimeBinarySha256"]
+            .as_str()
+            .is_some_and(|digest| digest.eq_ignore_ascii_case(actual_sha256))
+}
+
+fn brush_supports_quant16_m8(h: &Harness, executable: &Path) -> Result<bool> {
+    let scenario = &h.scenario;
+    if scenario.legacy_brush || !scenario.geometry_bundled {
+        return Ok(!scenario.legacy_brush);
+    }
+    if !scenario.bundled_brush_quant16_m8 {
+        return Ok(false);
+    }
+    // Authenticate the copied executable against the app lock, independently of resources.json.
+    let manifest = serde_json::from_str(include_str!("../../../engines/manifest.json"))?;
+    let actual_sha256 = ooo_splat_inference::sha256(executable).map_err(invalid)?;
+    Ok(locked_bundled_brush_quant16_m8(
+        scenario.bundled_brush_quant16_m8,
+        scenario.legacy_brush,
+        &manifest,
+        &actual_sha256,
+    ))
+}
+
 fn brush_dataset(args: &[String]) -> Result<&str> {
     let mut positional = None;
     let mut n = 0;
@@ -167,8 +222,9 @@ fn validate_arguments(engine: &str, operation: &str, args: &[String]) -> Result<
         ("colmap", "sequential_matcher") => "--database_path --FeatureMatching.gpu_index --FeatureMatching.use_gpu --SequentialMatching.loop_detection --SequentialMatching.loop_detection_num_images --SequentialMatching.loop_detection_period --SequentialMatching.overlap --SequentialMatching.vocab_tree_path",
         ("colmap", "vocab_tree_matcher") => "--database_path --FeatureMatching.gpu_index --FeatureMatching.use_gpu --VocabTreeMatching.vocab_tree_path --VocabTreeMatching.num_images",
         ("colmap", "vocab_tree_retriever") => "--database_image_list_path --database_path --num_checks --num_images --num_images_after_verification --num_neighbors --query_image_list_path --vocab_tree_path",
-        ("brush", "train") => "--export-every --export-name --export-path --growth-grad-threshold --growth-select-fraction --growth-start-iter --growth-stop-iter --max-resolution --max-splats --refine-every --sh-degree --total-train-iters --max-scene-batch-cache-size --alpha-mode --lr-mean --lr-mean-end --lr-coeffs-dc --lr-opac --lr-scale --lr-rotation --mean-noise-weight --geometry-supervision --geometry-orientation --geometry-free-space --geometry-depth-distortion --geometry-orientation-weight --geometry-free-space-weight --geometry-depth-distortion-weight --foreground-masks",
-        ("ffprobe", "probe" | "timestamps") => "-v -of -select_streams -show_entries -show_frames -show_format -show_streams",
+        ("brush", "train") => "--export-every --export-name --export-path --growth-grad-threshold --growth-select-fraction --growth-start-iter --growth-stop-iter --max-resolution --max-splats --refine-every --sh-degree --sh-storage --total-train-iters --max-scene-batch-cache-size --alpha-mode --lr-mean --lr-mean-end --lr-coeffs-dc --lr-opac --lr-scale --lr-rotation --mean-noise-weight --geometry-supervision --geometry-orientation --geometry-free-space --geometry-depth-distortion --geometry-orientation-weight --geometry-free-space-weight --geometry-depth-distortion-weight --foreground-masks",
+        ("ffprobe", "probe") => "-v -of -select_streams -show_entries -show_frames -show_format -show_streams",
+        ("ffprobe", "timestamps") => "-v -of -select_streams -show_entries -show_frames -show_format -show_streams -threads:v",
         ("ffmpeg", "extract" | "preview") => "-filter_script:v -filter_complex_script -fps_mode -hide_banner -i -nostats -nostdin -progress -q:v -start_number -stats_enc_pre -stats_enc_pre_fmt -y -ss -vf -frames:v -map -c:v -pix_fmt -copyts",
         _ => return Err(invalid("unmodelled argument grammar")),
     };
@@ -188,6 +244,7 @@ fn validate_arguments(engine: &str, operation: &str, args: &[String]) -> Result<
     ];
     let mut seen = BTreeSet::new();
     let mut positionals = 0;
+    let mut last_positional = None;
     let mut index = usize::from(engine == "colmap");
     // COLMAP's top-level -h has no command prefix.
     if engine == "colmap" && args.first().is_some_and(|a| a.starts_with('-')) {
@@ -197,6 +254,7 @@ fn validate_arguments(engine: &str, operation: &str, args: &[String]) -> Result<
         let flag = &args[index];
         if !flag.starts_with('-') {
             positionals += 1;
+            last_positional = Some(index);
             // FFmpeg options are scoped to each output (frames and masks).
             if engine == "ffmpeg" {
                 seen.clear();
@@ -204,7 +262,7 @@ fn validate_arguments(engine: &str, operation: &str, args: &[String]) -> Result<
             index += 1;
             continue;
         }
-        if !allowed.split_whitespace().any(|known| known == flag) || !seen.insert(flag) {
+        if !allowed.split_whitespace().any(|known| known == flag) || !seen.insert(flag.as_str()) {
             return Err(invalid(format!(
                 "unknown or duplicate {engine}:{operation} argument {flag}"
             )));
@@ -230,6 +288,40 @@ fn validate_arguments(engine: &str, operation: &str, args: &[String]) -> Result<
     if positionals > maximum {
         return Err(invalid("unexpected positional engine argument"));
     }
+    if engine == "ffprobe"
+        && operation == "timestamps"
+        && (!seen.contains("-show_frames")
+            || !last_positional.is_some_and(|index| index + 1 == args.len()))
+    {
+        return Err(invalid(
+            "ffprobe timestamps require -show_frames and a final input",
+        ));
+    }
+    if seen.contains("--sh-storage") && argument(args, "--sh-storage")? != "quant16-m8" {
+        return Err(invalid("unsupported Brush storage"));
+    }
+    if seen.contains("-threads:v") {
+        let value = argument(args, "-threads:v")?;
+        if !value.bytes().all(|byte| byte.is_ascii_digit())
+            || !value
+                .parse::<u8>()
+                .is_ok_and(|threads| (2..=8).contains(&threads))
+        {
+            return Err(invalid(
+                "ffprobe decoder threads must be a decimal integer from 2 to 8",
+            ));
+        }
+        let non_frame_entries = seen.contains("-show_entries")
+            && argument(args, "-show_entries")?.split(':').any(|entry| {
+                let section = entry.split_once('=').map_or(entry, |(name, _)| name);
+                !section.is_empty() && section != "frame" && !section.starts_with("frame_")
+            });
+        if seen.contains("-show_format") || seen.contains("-show_streams") || non_frame_entries {
+            return Err(invalid(
+                "ffprobe decoder threads are only modelled for frame timestamps",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -252,10 +344,10 @@ pub async fn execute(
         return Err(SplatError::Cancelled);
     }
     let (engine, operation) = operation(&spec)?;
-    let device_name = if engine == "brush" && operation == "train" {
-        environment_device_name(environment)?
+    let brush_adapter = if engine == "brush" && operation == "train" {
+        Some(environment_device(h, environment)?)
     } else {
-        String::new()
+        None
     };
     let args = spec
         .args
@@ -304,7 +396,22 @@ pub async fn execute(
             }
         }
     }
+    let brush_quant16_m8 = engine == "brush" && brush_supports_quant16_m8(h, &spec.executable)?;
     if engine == "brush" && operation == "train" {
+        let quantized = args.iter().any(|a| a == "--sh-storage");
+        let tiles: Vec<_> = environment
+            .iter()
+            .filter(|(k, _)| k == "BRUSH_TILE_SORT_BUDGET_MIB")
+            .collect();
+        if quantized {
+            if !brush_quant16_m8 || tiles.len() != 1 || tiles[0].1 != "32" {
+                return Err(invalid(
+                    "Brush storage and tile budget do not match the runtime",
+                ));
+            }
+        } else if !tiles.is_empty() {
+            return Err(invalid("Unexpected tile budget for FP32 Brush"));
+        }
         let dataset = safe_path(&h.root, Path::new(brush_dataset(&args)?))?;
         let actual = crate::pipeline::material_masks::foreground_inventory(
             &dataset.join("foreground_masks"),
@@ -410,6 +517,7 @@ pub async fn execute(
                         k.to_str(),
                         Some(
                             "CUBECL_WGPU_DEFAULT_DEVICE"
+                                | "BRUSH_TILE_SORT_BUDGET_MIB"
                                 | "DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1"
                                 | "RUST_LOG"
                                 | "RUST_BACKTRACE"
@@ -454,6 +562,18 @@ pub async fn execute(
             } else {
                 None
             },
+            gpu_proof: Vec::new(),
+            started_at_ms: (engine == "inference"
+                && operation.starts_with("check-")
+                && fault.as_ref().is_some_and(|fault| {
+                    fault.gate.is_some()
+                        || fault.cpu_preflight_ms.is_some()
+                        || fault.gpu_probe_ms.is_some()
+                }))
+            .then(clock_ms),
+            finished_at_ms: None,
+            exit_code: None,
+            webgpu_incompatible: None,
         });
         save_evidence(&h.root.join("invocations.json"), &*calls)?;
         (sequence, fault)
@@ -523,6 +643,17 @@ pub async fn execute(
         None
     };
     let result=async {
+        if fault.as_ref().is_some_and(|fault| fault.cpu_preflight_ms.is_some()) {
+            let cpu = h.calls.lock().unwrap()[sequence - 1].capability_request.as_ref()
+                .is_some_and(|request| request["device"]["kind"] == "cpu");
+            if !cpu { return Err(invalid("timed capability fixture requires actual CPU inference")); }
+        }
+        if let Some(millis) = fault.as_ref().and_then(|fault| fault.cpu_preflight_ms.or(fault.gpu_probe_ms)) {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(millis)) => {},
+                _ = cancel.cancelled() => return Err(SplatError::Cancelled),
+            }
+        }
         if let Some(gate)=fault.as_ref().and_then(|f|f.gate.as_ref()) {
             h.pending.lock().unwrap().insert(gate.clone());
             loop {
@@ -540,6 +671,10 @@ pub async fn execute(
         let mut stdout=match outcome {
             _ if engine == "inference" && stage == "probe" => {
                 let result = artifacts::probe_adapter(h, &args, outcome)?;
+                code = result.0; stderr = result.2; result.1
+            },
+            "success" if engine == "inference" && stage == "predict" => {
+                let result = artifacts::geometry_maps(h, &args)?;
                 code = result.0; stderr = result.2; result.1
             },
             "native_failed" if engine == "inference" && stage == "predict" => {
@@ -570,7 +705,21 @@ pub async fn execute(
                 stderr = "Finding good initial image pair\nRegistering initial image pair #1 and #2\nGlobal bundle adjustment\nDiscarding reconstruction due to bad initial pair\nFailed to create any sparse model\n".into();
                 String::new()
             },
-            "mapper_rejected_success" if engine == "colmap" && operation == "mapper" => artifacts::mapper_rejected_success(&args, &scope)?,
+            _ if engine == "colmap" && operation == "mapper" && outcome.starts_with("mapper_") => {
+                use artifacts::MapperOutput;
+                let fixture = match outcome {
+                    "mapper_rejected_success" => MapperOutput::RejectedIntrinsics,
+                    "mapper_empty_then_valid" => MapperOutput::EmptyThenValid,
+                    "mapper_empty_only" => MapperOutput::EmptyOnly,
+                    "mapper_dangling_empty" => MapperOutput::DanglingEmpty,
+                    "mapper_broken_nonempty" => MapperOutput::BrokenNonempty,
+                    _ => return Err(invalid(format!("unknown Mapper fixture {outcome}"))),
+                };
+                artifacts::mapper_fixture(&args, &scope, fixture)?
+            },
+            "truncated_matrix" | "damaged_prior_group" if engine == "colmap" => {
+                artifacts::truncated_matrix(&args, outcome == "damaged_prior_group")?
+            },
             "disconnected_matches" if engine == "colmap" && matches!(operation.as_str(), "sequential_matcher" | "exhaustive_matcher") => artifacts::disconnected_matches(&args)?,
             "oom" | "oom_unknown" | "oom_legacy" if engine=="brush" && operation=="train" => {
                 code=1; stderr="GPU out of memory: failed to allocate device memory\n".into();
@@ -587,12 +736,13 @@ pub async fn execute(
                 safe_path(&h.root,&path)?;artifacts::gaussian(&path,0)?;String::new()
             },
             "crash"=>{code = 0xC0000005_u32 as i32;stderr="engine process terminated abnormally\n".into();String::new()},
-            "success"=>success(h,&engine,stage,&args,fault.as_ref(),(&scope,gaussian_tag),&device_name)?,
+            "success" => success(h, &engine, stage, &args, fault.as_ref(), (&scope, gaussian_tag), brush_quant16_m8)?,
             _=>return Err(invalid(format!("unknown fault outcome {outcome}"))),
         };
         lifecycle::at_scope(scope.clone(), &format!("{engine}:{operation}"), "written", json!({"sequence":sequence})).await?;
-        if engine=="brush" && outcome!="success" {
-            stdout=format!("Created wgpu compute server on device AdapterInfo {{ name: \"{device_name}\" }}\n{stdout}");
+        if let Some(adapter) = brush_adapter {
+            stdout=format!("Created wgpu compute server on device AdapterInfo {{ name: {:?}, vendor: {}, device: {}, device_type: {}, driver: \"E2E fixture\", backend: Vulkan, device_pci_bus_id: {:?} }}\n{stdout}",
+                adapter.name, adapter.vendor_id, adapter.device_id, adapter.device_kind(), adapter.pci_bus_id.as_deref().unwrap_or_default());
         }
         for (stream,text)in [(ProcessStream::Stdout,&stdout),(ProcessStream::Stderr,&stderr)] {
             if let Some(file)=&mut log {file.write_all(text.as_bytes())?;}
@@ -616,7 +766,23 @@ pub async fn execute(
     };
     {
         let mut calls = h.calls.lock().unwrap();
-        calls[sequence - 1].outcome = status.into();
+        let invocation = &mut calls[sequence - 1];
+        invocation.outcome = status.into();
+        invocation.finished_at_ms = invocation.started_at_ms.map(|_| clock_ms());
+        if let Ok(output) = &result {
+            if engine == "inference" {
+                invocation.exit_code = output.exit_code;
+                if output.exit_code == Some(ooo_splat_inference::GPU_INCOMPATIBLE_EXIT) {
+                    invocation.webgpu_incompatible = output
+                        .stderr
+                        .lines()
+                        .last()
+                        .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                        .filter(|event| event["event"] == "webgpuIncompatible");
+                }
+            }
+            invocation.gpu_proof = observed_gpus(h, &engine, &args, brush_adapter, output)?;
+        }
         save_evidence(&h.root.join("invocations.json"), &*calls)?;
     }
     if let Some(mut file) = log {
@@ -657,7 +823,7 @@ fn success(
     args: &[String],
     fault: Option<&Fault>,
     initialization: (&lifecycle::Scope, u32),
-    device_name: &str,
+    brush_quant16_m8: bool,
 ) -> Result<String> {
     lifecycle::with_process_writer(initialization.0, || {
         let (scope, gaussian_tag) = initialization;
@@ -665,20 +831,30 @@ fn success(
             return Ok(help());
         }
         match (engine, op) {
-            ("brush", "help") if h.scenario.geometry => Ok("--geometry-supervision\n--geometry-orientation\n--geometry-free-space\n--geometry-depth-distortion\n--geometry-orientation-weight\n--geometry-free-space-weight\n--geometry-depth-distortion-weight\n--foreground-masks\n".into()),
-            ("brush", "help") => Ok("--foreground-masks\n".into()),
-            ("inference", "predict") => artifacts::geometry_maps(h,args),
-            ("geometry", "free_space" | "votes") => artifacts::geometry_compute(h,args),
+            ("brush", "help") => {
+                let mut help = String::from("--foreground-masks\n");
+                if h.scenario.geometry {
+                    help.push_str("--geometry-supervision\n--geometry-orientation\n--geometry-free-space\n--geometry-depth-distortion\n--geometry-orientation-weight\n--geometry-free-space-weight\n--geometry-depth-distortion-weight\n");
+                }
+                if brush_quant16_m8 {
+                    help.push_str("--compact-sh-gradients\n--sh-storage <SH_STORAGE>\n  [default: fp32] [possible values: fp32, quant16, quant16-m8]\n");
+                }
+                Ok(help)
+            }
+            ("geometry", "free_space" | "votes") => artifacts::geometry_compute(h, args),
             ("geometry", "pair") => {
                 if args.len() != 3 || !args[1..].iter().all(|p| is_capability_path(Path::new(p))) {
                     return Err(invalid("invalid isolated compute capability request pair"));
                 }
                 let mut messages = String::new();
                 for path in &args[1..] {
-                    messages.push_str(&artifacts::geometry_compute(h, &["--geometry-request".into(), path.clone()])?);
+                    messages.push_str(&artifacts::geometry_compute(
+                        h,
+                        &["--geometry-request".into(), path.clone()],
+                    )?);
                 }
                 Ok(messages)
-            },
+            }
             ("colmap", "image_undistorter") if h.scenario.geometry => artifacts::undistort(args),
             ("colmap", "feature_extractor") => artifacts::features(args),
             ("colmap", "vocab_tree_retriever") => {
@@ -718,10 +894,12 @@ fn success(
                 safe_path(&h.root, &output)?;
                 let points = if h.scenario.sog_sh3_fixture { 8192 } else { 64 };
                 artifacts::gaussian_tagged(&output, points, gaussian_tag)?;
-                let device = device_name;
                 // Deliberately differs from the published PLY: publication
                 // must count the validated file, not borrow a progress-log count.
-                Ok(format!("Created wgpu compute server on device AdapterInfo {{ name: \"{device}\", vendor: 4318 }}\nInitial splats initialized in 1ms: 64\nRefine iter {}, 128 splats.\n",argument(args,"--total-train-iters")?))
+                Ok(format!(
+                    "Initial splats initialized in 1ms: 64\nRefine iter {}, 128 splats.\n",
+                    argument(args, "--total-train-iters")?
+                ))
             }
             ("ffprobe", "probe" | "timestamps") => {
                 let i = fixture(
@@ -730,17 +908,7 @@ fn success(
                 )?;
                 let count = (i.fps * i.duration).round() as usize;
                 if op == "timestamps" {
-                    return Ok((0..count)
-                        .map(|n| {
-                            format!(
-                                "frame|best_effort_timestamp={}|best_effort_timestamp_time={:.12}\n",
-                                (i.timestamps.get(n).copied().unwrap_or(n as f64 / i.fps)
-                                    * 1_000_000.)
-                                    .round() as i64,
-                                i.timestamps.get(n).copied().unwrap_or(n as f64 / i.fps)
-                            )
-                        })
-                        .collect());
+                    return probe_frame_rows(i, count);
                 }
                 Ok(json!({"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":i.width,"height":i.height,"time_base":"1/1000000","r_frame_rate":format!("{}/1000",(i.fps*1000.).round()),"avg_frame_rate":format!("{}/1000",(i.fps*1000.).round()),"duration":i.duration.to_string(),"nb_frames":i.reported_frame_count.unwrap_or(count as u64).to_string(),"pix_fmt":if i.alpha{"rgba"}else{"yuv420p"},"side_data_list":if i.erp{vec![json!({"side_data_type":"Spherical Mapping","projection":"equirectangular"})]}else{vec![]}}],"format":{"duration":i.duration.to_string(),"format_name":"mov,mp4"}}).to_string())
             }
@@ -756,16 +924,117 @@ fn success(
         }
     })
 }
-fn environment_device_name(environment: &[(OsString, OsString)]) -> Result<String> {
+
+fn probe_frame_rows(input: &InputFixture, count: usize) -> Result<String> {
+    if input
+        .probe_timestamp_overrides
+        .keys()
+        .any(|&index| index >= count)
+    {
+        return Err(invalid(
+            "probe timestamp override is outside the declared source",
+        ));
+    }
+    Ok((0..count)
+        .map(|index| {
+            let seconds = match input.probe_timestamp_overrides.get(&index) {
+                Some(ProbeTimestampOverride::Unavailable) => {
+                    return "frame|best_effort_timestamp=N/A|best_effort_timestamp_time=N/A\n"
+                        .into();
+                }
+                // Keep the section marker so this frame retains its ordinal.
+                Some(ProbeTimestampOverride::Missing) => return "frame\n".into(),
+                Some(ProbeTimestampOverride::Seconds { seconds }) => *seconds,
+                None => input
+                    .timestamps
+                    .get(index)
+                    .copied()
+                    .unwrap_or(index as f64 / input.fps),
+            };
+            let pts = (seconds * 1_000_000.).round() as i64;
+            format!("frame|best_effort_timestamp={pts}|best_effort_timestamp_time={seconds:.12}\n")
+        })
+        .collect())
+}
+
+fn environment_device<'a>(
+    h: &'a Harness,
+    environment: &[(OsString, OsString)],
+) -> Result<&'a gpu::Adapter> {
     let device = environment
         .iter()
         .find(|(key, _)| key == "CUBECL_WGPU_DEFAULT_DEVICE")
-        .and_then(|(_, value)| value.to_str());
-    match device {
-        Some("DiscreteGpu(0)") => Ok("E2E GPU 0".into()),
-        Some("DiscreteGpu(1)") => Ok("E2E GPU 1".into()),
-        _ => Err(invalid("missing or undeclared Brush device binding")),
+        .and_then(|(_, value)| value.to_str())
+        .ok_or_else(|| invalid("missing Brush device binding"))?;
+    h.adapters
+        .iter()
+        .find(|adapter| adapter.cubecl_device().as_deref() == Some(device))
+        .ok_or_else(|| invalid("undeclared Brush device binding"))
+}
+
+fn observed_gpus(
+    h: &Harness,
+    engine: &str,
+    args: &[String],
+    brush_adapter: Option<&gpu::Adapter>,
+    output: &ProcessOutput,
+) -> Result<Vec<serde_json::Value>> {
+    let mut proofs: Vec<serde_json::Value> = output
+        .stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|event| {
+            matches!(
+                event["event"].as_str(),
+                Some("adapterQualified" | "backendVerified" | "geometryAdapterObserved")
+            )
+        })
+        .collect();
+    if let Some(adapter) = brush_adapter {
+        proofs.push(json!({"event":"brushAdapterObserved","adapter":adapter.name,"adapterPciBusId":adapter.pci_bus_id,
+            "vendorId":adapter.vendor_id,"deviceId":adapter.device_id,"backend":"Vulkan"}));
     }
+    if engine == "colmap" {
+        let index = [
+            "--FeatureExtraction.gpu_index",
+            "--FeatureMatching.gpu_index",
+            "--Mapper.ba_global_gpu_index",
+        ]
+        .into_iter()
+        .find_map(|flag| argument(args, flag).ok());
+        if let Some(index) = index {
+            let index = index.parse::<u32>().map_err(invalid)?;
+            let adapter = h
+                .adapters
+                .iter()
+                .find(|adapter| adapter.cuda_index == Some(index))
+                .ok_or_else(|| invalid("undeclared COLMAP CUDA ordinal"))?;
+            proofs.push(json!({"event":"colmapAdapterObserved","index":index,"adapter":adapter.name,
+                "adapterPciBusId":adapter.pci_bus_id,"vendorId":adapter.vendor_id,"deviceId":adapter.device_id}));
+        }
+    }
+    if engine == "inference" {
+        let prefix = "WebGPU EP selected physical adapter index ";
+        for header in output
+            .stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix(prefix))
+        {
+            let (index, count) = header
+                .split_once(" of ")
+                .ok_or_else(|| invalid("invalid simulated Dawn banner"))?;
+            let index = index.parse::<u32>().map_err(invalid)?;
+            let count = count.parse::<u32>().map_err(invalid)?;
+            let adapter = h
+                .adapters
+                .iter()
+                .find(|adapter| adapter.dawn_index == Some(index))
+                .ok_or_else(|| invalid("undeclared simulated Dawn ordinal"))?;
+            proofs.push(json!({"event":"dawnAdapterObserved","index":index,"count":count,"adapter":adapter.name,
+                "adapterPciBusId":adapter.dawn_pci_bus_id()}));
+        }
+    }
+    Ok(proofs)
 }
 #[cfg(test)]
 fn extract(h: &Harness, args: &[String]) -> Result<String> {
@@ -890,6 +1159,79 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bundled_brush_quant16_m8_requires_the_locked_13_runtime_and_capability() {
+        let current = "a".repeat(64);
+        let wrong_binary = "b".repeat(64);
+        let scenario: Scenario = serde_json::from_value(json!({
+            "name": "bundled-quant16",
+            "inputs": [],
+            "allowedOperations": ["brush:help"],
+            "geometryBundled": true,
+            "bundledBrushQuant16M8": true,
+        }))
+        .unwrap();
+        let lock = json!({"engines": [{
+            "name": "Brush",
+            "target": "x86_64-pc-windows-msvc",
+            "version": "1.3.0",
+            "releaseTag": "ooo-v1.3.0",
+            "runtimeBinarySha256": current.to_ascii_uppercase(),
+        }]});
+        let mut old_lock = lock.clone();
+        old_lock["engines"][0]["version"] = json!("1.2.0");
+        old_lock["engines"][0]["releaseTag"] = json!("ooo-v1.2.0");
+        assert!(locked_bundled_brush_quant16_m8(
+            scenario.bundled_brush_quant16_m8,
+            scenario.legacy_brush,
+            &lock,
+            &current,
+        ));
+        assert!(!locked_bundled_brush_quant16_m8(
+            true, false, &old_lock, &current
+        ));
+        assert!(!locked_bundled_brush_quant16_m8(
+            true,
+            false,
+            &lock,
+            &wrong_binary
+        ));
+        assert!(!locked_bundled_brush_quant16_m8(
+            false, false, &lock, &current
+        ));
+        assert!(!locked_bundled_brush_quant16_m8(
+            true, true, &lock, &current
+        ));
+    }
+
+    #[test]
+    fn probe_timestamp_overrides_preserve_decoder_ordinals() {
+        let input: InputFixture = serde_json::from_value(json!({
+            "name": "clip.mp4", "kind": "video", "fps": 5, "duration": 1,
+            "timestamps": [2.0, 2.2, 2.4, 2.6, 2.8],
+            "probeTimestampOverrides": {
+                "1": {"kind": "unavailable"},
+                "2": {"kind": "missing"},
+                "3": {"kind": "seconds", "seconds": 1.5}
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            probe_frame_rows(&input, 5)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            [
+                "frame|best_effort_timestamp=2000000|best_effort_timestamp_time=2.000000000000",
+                "frame|best_effort_timestamp=N/A|best_effort_timestamp_time=N/A",
+                "frame",
+                "frame|best_effort_timestamp=1500000|best_effort_timestamp_time=1.500000000000",
+                "frame|best_effort_timestamp=2800000|best_effort_timestamp_time=2.800000000000",
+            ]
+        );
+        assert!(probe_frame_rows(&input, 3).is_err());
+    }
+
+    #[test]
     fn adapter_rejects_unknown_duplicate_and_missing_arguments() {
         let args = ["mapper", "--database_path", "owned.db"].map(String::from);
         assert!(validate_arguments("colmap", "mapper", &args).is_ok());
@@ -904,10 +1246,91 @@ mod tests {
             assert!(validate_arguments("colmap", "mapper", &broken).is_err());
         }
     }
+
+    #[test]
+    fn ffprobe_frame_probe_threads_are_scoped_and_bounded() {
+        let validate = |args: &[&str]| {
+            let spec = ProcessSpec {
+                executable: "ffprobe.exe".into(),
+                args: args.iter().copied().map(OsString::from).collect(),
+                working_directory: None,
+                log_path: None,
+                observer: None,
+            };
+            let (engine, op) = operation(&spec).unwrap();
+            let args: Vec<_> = args.iter().copied().map(str::to_owned).collect();
+            validate_arguments(&engine, &op, &args)
+        };
+        assert!(validate(&["-show_frames", "source.mp4"]).is_ok());
+        assert!(validate(&["-show_streams", "source.mp4"]).is_ok());
+        for boundary in ["2", "8"] {
+            assert!(validate(&["-show_frames", "-threads:v", boundary, "source.mp4"]).is_ok());
+        }
+        assert!(validate(&[
+            "-show_frames",
+            "-show_entries",
+            "frame=best_effort_timestamp,best_effort_timestamp_time",
+            "-threads:v",
+            "4",
+            "source.mp4",
+        ])
+        .is_ok());
+        for invalid_threads in ["0", "1", "9", "+2", "2.0", "0x2"] {
+            assert!(
+                validate(&["-show_frames", "-threads:v", invalid_threads, "source.mp4"]).is_err()
+            );
+        }
+        for args in [
+            &["-show_frames", "-threads:v"][..],
+            &["-show_frames", "-threads:v", "source.mp4"],
+            &["-show_frames", "-threads:v", "4"],
+            &["-show_frames", "source.mp4", "-threads:v", "4"],
+            &[
+                "-show_frames",
+                "-threads:v",
+                "4",
+                "-threads:v",
+                "8",
+                "source.mp4",
+            ],
+            &["-show_streams", "-threads:v", "4", "source.mp4"],
+            &[
+                "-show_frames",
+                "-show_streams",
+                "-threads:v",
+                "4",
+                "source.mp4",
+            ],
+            &[
+                "-show_frames",
+                "-show_format",
+                "-threads:v",
+                "4",
+                "source.mp4",
+            ],
+            &[
+                "-show_frames",
+                "-show_entries",
+                "frame=best_effort_timestamp:stream=width",
+                "-threads:v",
+                "4",
+                "source.mp4",
+            ],
+        ] {
+            assert!(validate(args).is_err(), "accepted ffprobe {args:?}");
+        }
+    }
+
     #[test]
     fn source_identity_is_full_path_and_extraction_never_invents_missing_frames() {
         let dir = tempfile::tempdir().unwrap();
-        let h=Harness{root:dir.path().into(),scenario:serde_json::from_value(json!({"name":"bounds","inputs":[{"name":"one/clip.mp4","kind":"video","fps":30},{"name":"two/clip.mp4","kind":"video","fps":60}],"allowedOperations":["ffmpeg:extract"]})).unwrap(),calls:Mutex::default(),released:Mutex::default(),pending:Mutex::default(),changed:Notify::new(),lifecycle:lifecycle::Lifecycle::default(),deferred:Mutex::default()};
+        let h = harness(
+            dir.path(),
+            json!({"name":"bounds","inputs":[
+            {"name":"one/clip.mp4","kind":"video","fps":30},
+            {"name":"two/clip.mp4","kind":"video","fps":60}
+        ],"allowedOperations":["ffmpeg:extract"]}),
+        );
         let input = h.root.join("fixtures/two/clip.mp4");
         assert_eq!(fixture(&h, &input.display().to_string()).unwrap().fps, 60.);
         let script = h.root.join("select.txt");
@@ -932,21 +1355,52 @@ mod tests {
     }
     #[test]
     fn device_binding_is_not_invented_or_borrowed_from_a_previous_call() {
-        assert!(environment_device_name(&[]).is_err());
-        assert!(environment_device_name(&[(
-            "CUBECL_WGPU_DEFAULT_DEVICE".into(),
-            "DiscreteGpu(9)".into()
-        )])
-        .is_err());
-        assert_eq!(
-            environment_device_name(&[(
-                "CUBECL_WGPU_DEFAULT_DEVICE".into(),
-                "DiscreteGpu(1)".into()
-            )])
-            .unwrap(),
-            "E2E GPU 1"
+        let dir = tempfile::tempdir().unwrap();
+        let h = harness(
+            dir.path(),
+            json!({
+                "name":"device-binding","inputs":[{"name":"photos","kind":"images"}],
+                "allowedOperations":["brush:train"],"gpuAdapters":[
+                    {"id":"second","name":"E2E GPU 1","kind":"discreteGpu","brushIndex":1,
+                        "pciBusId":"0000:02:00.0","vendorId":4318,"deviceId":2},
+                    {"id":"first","name":"E2E GPU 0","kind":"discreteGpu","brushIndex":0,
+                        "pciBusId":"0000:01:00.0","vendorId":4318,"deviceId":1,"recommended":true}
+                ]
+            }),
         );
+        assert!(environment_device(&h, &[]).is_err());
+        assert!(environment_device(
+            &h,
+            &[("CUBECL_WGPU_DEFAULT_DEVICE".into(), "DiscreteGpu(9)".into(),)]
+        )
+        .is_err());
+        let selected = environment_device(
+            &h,
+            &[("CUBECL_WGPU_DEFAULT_DEVICE".into(), "DiscreteGpu(1)".into())],
+        )
+        .unwrap();
+        assert_eq!(selected.name, "E2E GPU 1");
+        assert_eq!(selected.pci_bus_id.as_deref(), Some("0000:02:00.0"));
+        assert_eq!(selected.device_id, 2);
+        assert!(environment_device(&h, &[]).is_err());
     }
+
+    fn harness(root: &Path, fixture: serde_json::Value) -> Harness {
+        let scenario = serde_json::from_value(fixture).unwrap();
+        let adapters = gpu::adapters(&scenario, false).unwrap();
+        Harness {
+            root: root.into(),
+            scenario,
+            adapters,
+            calls: Mutex::default(),
+            released: Mutex::default(),
+            pending: Mutex::default(),
+            changed: Notify::new(),
+            lifecycle: lifecycle::Lifecycle::default(),
+            deferred: Mutex::default(),
+        }
+    }
+
     #[test]
     fn unknown_executable_has_no_real_process_fallback() {
         let spec = ProcessSpec {

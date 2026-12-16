@@ -13,7 +13,7 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({ confirm: mocks.confirm, open: vi.f
 vi.mock("@tauri-apps/plugin-opener", () => ({ revealItemInDir: vi.fn() }));
 
 import { probeAndPlan, prepareErrorReport,sendErrorReport,beginGaussianVideoExport,beginGaussianHtmlExport,commitGaussianHtmlExport,cancelGaussianHtmlExport,checkColmapAcceleration, classifyDroppedInput, confirmSmallImageSequence, getAppRuntimeStatus, revealProject, revealProjectLogs } from "./backend";
-import { resumePipeline, startPipeline } from './backend';
+import { checkGeometryModel, resumePipeline, startPipeline } from './backend';
 
 describe("backend browser guards", () => {
   it('continues an identified task before project creation and preserves terminal task/run identity', async () => {
@@ -95,6 +95,33 @@ describe("backend browser guards", () => {
   it("does not invoke the acceleration command outside Tauri", async () => {
     await expect(checkColmapAcceleration()).resolves.toBeNull();
     expect(mocks.invoke).not.toHaveBeenCalled();
+  });
+
+  it("reads optional model health independently and forwards the refresh flag", async () => {
+    await expect(checkGeometryModel()).resolves.toEqual({ state: "notConfigured", path: null, detail: "" });
+    expect(mocks.invoke).not.toHaveBeenCalled();
+    (window as typeof window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    const healthy = { state: "ready", path: "E:/models/moge2.onnx", detail: "" };
+    mocks.invoke.mockResolvedValueOnce(healthy).mockResolvedValueOnce(healthy);
+    await expect(checkGeometryModel()).resolves.toEqual(healthy);
+    await expect(checkGeometryModel(true)).resolves.toEqual(healthy);
+    expect(mocks.invoke.mock.calls).toEqual([
+      ["check_geometry_model", { refresh: false }],
+      ["check_geometry_model", { refresh: true }],
+    ]);
+  });
+
+  it("shows a local alias in deletion confirmation but sends only the unchanged project ID", async () => {
+    const { confirmAndDeleteProject } = await import("./backend");
+    const project = { id: "project-id", name: "original" } as Parameters<typeof confirmAndDeleteProject>[0];
+    mocks.confirm.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    await expect(confirmAndDeleteProject(project, undefined, "本机 {1} $&")).resolves.toBe(false);
+    expect(mocks.confirm.mock.calls[0][0]).toContain("本机 {1} $&");
+    expect(mocks.confirm.mock.calls[0][0]).not.toContain("original");
+    expect(mocks.invoke).not.toHaveBeenCalled();
+    await expect(confirmAndDeleteProject(project, undefined, "本机 {1} $&")).resolves.toBe(true);
+    expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("delete_project", { projectId: "project-id" });
+    expect(project.name).toBe("original");
   });
 
   it("uses validated backend commands for runtime state and project folders", async () => {

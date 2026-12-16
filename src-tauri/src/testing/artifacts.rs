@@ -20,6 +20,13 @@ pub(super) fn geometry_compute(h: &Harness, args: &[String]) -> Result<String> {
     if !h.scenario.geometry_compute {
         return Err(invalid("undeclared geometry compute worker"));
     }
+    let device = h
+        .adapters
+        .iter()
+        .filter(|adapter| adapter.cubecl_device().is_some())
+        .map(gpu::Adapter::geometry_binding)
+        .find(|binding| *binding == request.device)
+        .ok_or_else(|| invalid("unknown simulated Vulkan binding"))?;
     let mut messages = String::new();
     let mut stats = job::Stats::default();
     let output=job::execute_reference_observed(&request,&tokio_util::sync::CancellationToken::new(),|a,b| {
@@ -27,7 +34,7 @@ pub(super) fn geometry_compute(h: &Harness, args: &[String]) -> Result<String> {
     }, &mut stats).map_err(invalid)?;
     request
         .seal(
-            request.device.name.clone(),
+            device.name.clone(),
             output,
             job::Stats {
                 // External GPU execution is simulated, but the actual
@@ -40,6 +47,12 @@ pub(super) fn geometry_compute(h: &Harness, args: &[String]) -> Result<String> {
             },
         )
         .map_err(invalid)?;
+    messages.push_str(&format!(
+        "{}\n",
+        json!({"event":"geometryAdapterObserved","jobId":request.job_id,"adapter":device.name,
+            "backend":device.backend,"adapterPciBusId":device.pci_bus_id,"vendorId":device.vendor_id,
+            "deviceId":device.device_id})
+    ));
     Ok(messages)
 }
 pub(super) const BRUSH_FIXTURE: &[u8] = b"E2E placeholder, never executable";
@@ -47,6 +60,9 @@ pub(super) const RESOURCE_FIXTURE: &[u8] = b"E2E simulated resource, never loade
 
 pub(super) fn prepare_inputs(h: &Harness) -> Result<()> {
     std::fs::create_dir_all(h.root.join("fixtures"))?;
+    let preserve_missing_videos = std::env::var_os("OOOSPLAT_E2E_KEEP_MISSING_VIDEOS")
+        .is_some_and(|value| value == "1")
+        && !h.calls.lock().unwrap().is_empty();
     let paths = crate::engines::EnginePaths::from_root(h.root.join("engines"));
     for path in [&paths.ffmpeg, &paths.ffprobe, &paths.colmap, &paths.brush] {
         std::fs::create_dir_all(path.parent().unwrap())?;
@@ -173,7 +189,7 @@ pub(super) fn prepare_inputs(h: &Harness) -> Result<()> {
         let path = safe_path(&h.root, &h.root.join("fixtures").join(&i.name))?;
         std::fs::create_dir_all(path.parent().ok_or_else(|| invalid("fixture parent"))?)?;
         if i.kind == "video" {
-            if !path.exists() {
+            if !preserve_missing_videos && !path.exists() {
                 std::fs::write(
                     path,
                     b"OOOSplat E2E video identity; metadata supplied by process adapter",
@@ -293,19 +309,39 @@ pub(super) fn undistort(args: &[String]) -> Result<String> {
     Ok("Undistortion fixture complete\n".into())
 }
 
-fn bundled_adapter(h: &Harness, index: u32) -> Option<String> {
-    (index < if h.scenario.multiple_gpus { 2 } else { 1 }).then(|| format!("E2E GPU {index}"))
+fn dawn_device<'a>(
+    h: &'a Harness,
+    request: &ooo_splat_inference::Request,
+) -> Option<(u32, &'a gpu::Adapter)> {
+    let ooo_splat_inference::Device::WebGpu { index } = request.device else {
+        return None;
+    };
+    // The saved recipe may retain an older Dawn index. The bound execution
+    // index addresses the adapter in this run's independent inventory.
+    let index = request
+        .webgpu_binding
+        .as_ref()
+        .map_or(index, |binding| binding.adapter_index);
+    h.adapters
+        .iter()
+        .find(|adapter| adapter.dawn_index == Some(index))
+        .map(|adapter| (index, adapter))
 }
 
 pub(super) fn matches_fixture_gpu(h: &Harness, request: &ooo_splat_inference::Request) -> bool {
-    let ooo_splat_inference::Device::WebGpu { index } = request.device else {
+    let Some((_, adapter)) = dawn_device(h, request) else {
         return false;
     };
+    if let Some(binding) = &request.webgpu_binding {
+        return adapter.dawn_pci_bus_id() == Some(binding.pci_bus_id.as_str())
+            && adapter.vendor_id == binding.vendor_id
+            && adapter.device_id == binding.device_id
+            && request.expected_adapter.as_deref() == Some(adapter.name.as_str());
+    }
     if h.scenario.geometry_bundled {
-        bundled_adapter(h, index)
-            .is_some_and(|name| request.expected_adapter.as_deref() == Some(&name))
+        request.expected_adapter.as_deref() == Some(adapter.name.as_str())
     } else {
-        h.scenario.geometry_webgpu && index == 3 && request.expected_adapter.is_none()
+        h.scenario.geometry_webgpu && request.expected_adapter.is_none()
     }
 }
 
@@ -322,10 +358,10 @@ pub(super) fn probe_adapter(
     let request: inference::Request = serde_json::from_slice(&std::fs::read(path)?)?;
     let manifest = safe_path(&h.root, &request.resource_manifest)?;
     let resources = inference::Resources::read(&manifest).map_err(invalid)?;
-    let inference::Device::WebGpu { index } = request.device else {
+    let inference::Device::WebGpu { .. } = request.device else {
         return Err(invalid("invalid probe device"));
     };
-    let expected = resources
+    resources
         .expected_adapter(&request)
         .map_err(invalid)?
         .ok_or_else(|| invalid("missing probe target"))?;
@@ -350,17 +386,28 @@ pub(super) fn probe_adapter(
         + &event("device", "enter")
         + &event("device", "returned")
         + &event("session", "enter");
-    if !matches_fixture_gpu(h, &request) {
-        let reason = if bundled_adapter(h, index).is_some() {
-            format!("WebGPU EP selected physical adapter index {index} of 2\n")
-                + r#"{"event":"webgpuIncompatible","reason":"adapter_unconfirmed"}"#
-        } else {
-            r#"{"event":"webgpuIncompatible","reason":"adapter_unavailable"}"#.into()
-        };
+    let count = h.adapters.iter().filter(|a| a.dawn_index.is_some()).count();
+    let Some((index, actual)) = dawn_device(h, &request) else {
+        return Ok((
+            inference::GPU_INCOMPATIBLE_EXIT,
+            stdout + &event("session", "failed"),
+            format!(
+                "WebGPU adapter index is out of range; Dawn enumerated {count} adapter(s)\n{}",
+                r#"{"event":"webgpuIncompatible","reason":"adapter_unavailable"}"#
+            ),
+        ));
+    };
+    let selection = format!("WebGPU EP selected physical adapter index {index} of {count}\n");
+    let outcome = if outcome == "success" {
+        actual.probe_failure.as_deref().unwrap_or(outcome)
+    } else {
+        outcome
+    };
+    if outcome == "success" && !matches_fixture_gpu(h, &request) {
         return Ok((
             inference::GPU_INCOMPATIBLE_EXIT,
             stdout + &event("session", "returned"),
-            reason,
+            selection + r#"{"event":"webgpuIncompatible","reason":"adapter_unconfirmed"}"#,
         ));
     }
     let (code, stderr) = match outcome {
@@ -380,16 +427,17 @@ pub(super) fn probe_adapter(
             stdout += &event("matMul", "returned");
             stdout += &format!(
                 "{}\n",
-                json!({"version":1,"jobId":request.job_id,"event":"adapterQualified","adapter":expected,"index":index})
+                json!({"version":1,"jobId":request.job_id,"event":"adapterQualified","adapter":actual.name,"index":index,
+                    "adapterPciBusId":actual.dawn_pci_bus_id(),"bindingEvidence":"processNode","gpuComputeNodes":1,"provider":"WebGPU"})
             );
             (0, "")
         }
         _ => return Err(invalid("unexpected probe scenario or physical adapter")),
     };
-    Ok((code, stdout, stderr.into()))
+    Ok((code, stdout, selection + stderr))
 }
 
-pub(super) fn geometry_maps(h: &Harness, args: &[String]) -> Result<String> {
+pub(super) fn geometry_maps(h: &Harness, args: &[String]) -> Result<(i32, String, String)> {
     use ooo_splat_inference as inference;
     let request: inference::Request =
         serde_json::from_reader(std::fs::File::open(engine::argument(args, "--request")?)?)?;
@@ -403,12 +451,39 @@ pub(super) fn geometry_maps(h: &Harness, args: &[String]) -> Result<String> {
     if !h.scenario.geometry
         || request.model_id != inference::MOGE2_MODEL_ID
         || request.version != inference::PROTOCOL_VERSION
-        || !((request.device == inference::Device::Cpu && request.expected_adapter.is_none())
-            || matches_fixture_gpu(h, &request))
         || inference::sha256(&request.resource_manifest).map_err(invalid)?
             != request.resource_sha256
     {
         return Err(invalid("invalid geometry request"));
+    }
+    if !(request.device == inference::Device::Cpu && request.expected_adapter.is_none())
+        && !matches_fixture_gpu(h, &request)
+    {
+        // The direct request can be the first native check of a hinted Dawn
+        // index. A well-formed binding can still find a different adapter.
+        if !h.scenario.geometry_bundled
+            || !matches!(request.device, inference::Device::WebGpu { .. })
+            || request.webgpu_binding.is_none()
+            || request.expected_adapter.is_none()
+        {
+            return Err(invalid("invalid geometry device request"));
+        }
+        let observed = dawn_device(h, &request);
+        let reason = if observed.is_some() {
+            "adapter_unconfirmed"
+        } else {
+            "adapter_unavailable"
+        };
+        let mut stderr = String::new();
+        if let Some((index, _)) = observed {
+            let count = h.adapters.iter().filter(|a| a.dawn_index.is_some()).count();
+            stderr = format!("WebGPU EP selected physical adapter index {index} of {count}\n");
+        }
+        stderr.push_str(&format!(
+            "{}\n",
+            json!({"event":"webgpuIncompatible","reason":reason})
+        ));
+        return Ok((inference::GPU_INCOMPATIBLE_EXIT, String::new(), stderr));
     }
     let inference::ModelRequest::Moge2 { images, normals } = &request.model;
     if super::engine::is_capability_path(&request.input_root) {
@@ -568,9 +643,15 @@ pub(super) fn geometry_maps(h: &Harness, args: &[String]) -> Result<String> {
             },
         )?;
     }
-    let backend = matches!(request.device, inference::Device::WebGpu{..}).then(||
-        format!("{}\n", serde_json::json!({"version":1,"jobId":request.job_id,"event":"backendVerified","provider":"WebGPU","gpuComputeNodes":1,"adapter":request.expected_adapter.as_deref().unwrap_or("E2E GPU 0")})));
-    Ok(backend
+    let backend = dawn_device(h, &request).map(|(index, actual)| {
+        format!(
+            "{}\n",
+            json!({"version":1,"jobId":request.job_id,"event":"backendVerified","provider":"WebGPU",
+                "gpuComputeNodes":1,"adapter":actual.name,"index":index,"adapterPciBusId":actual.dawn_pci_bus_id(),
+                "bindingEvidence":"processNode"})
+        )
+    });
+    let stdout = backend
         .into_iter()
         .chain((1..=images.len()).map(|current| {
             format!(
@@ -584,7 +665,8 @@ pub(super) fn geometry_maps(h: &Harness, args: &[String]) -> Result<String> {
                 })
             )
         }))
-        .collect())
+        .collect();
+    Ok((0, stdout, String::new()))
 }
 pub(super) fn features(args: &[String]) -> Result<String> {
     let database = engine::argument(args, "--database_path")?;
@@ -793,6 +875,44 @@ pub(super) fn disconnected_matches(args: &[String]) -> Result<String> {
     sql(db.execute("UPDATE two_view_geometries SET rows=0, data=x'', config=0 WHERE (pair_id/2147483647-1)/3 != (pair_id%2147483647-1)/3", []))?;
     Ok(log)
 }
+
+/// Simulate an exit-zero producer with a single truncated matrix row. The
+/// database itself remains readable so the application's validator must run.
+pub(super) fn truncated_matrix(args: &[String], earlier_group: bool) -> Result<String> {
+    let (log, statement) = match (args.first().map(String::as_str), earlier_group) {
+        (Some("feature_extractor"), false) => (
+            features(args)?,
+            "UPDATE descriptors SET data=x'00' WHERE image_id=(SELECT MAX(image_id) FROM descriptors)",
+        ),
+        // Damage a previous group's row after its own postcheck passed. Only
+        // the later whole-database validation can detect this inconsistency.
+        (Some("feature_extractor"), true) => (
+            features(args)?,
+            "UPDATE descriptors SET data=x'00' WHERE image_id=(SELECT MIN(image_id) FROM descriptors)",
+        ),
+        (Some("exhaustive_matcher"), false) => (
+            matches(args)?,
+            "UPDATE matches SET data=x'00' WHERE pair_id=(SELECT MIN(pair_id) FROM matches)",
+        ),
+        _ => return Err(invalid("unsupported matrix fixture")),
+    };
+    let db = sql(Connection::open(engine::argument(args, "--database_path")?))?;
+    if sql(db.execute(statement, []))? != 1 {
+        return Err(invalid("missing matrix fixture row"));
+    }
+    Ok(format!("{log}E2E truncated matrix fixture\n"))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MapperOutput {
+    Normal,
+    RejectedIntrinsics,
+    EmptyThenValid,
+    EmptyOnly,
+    DanglingEmpty,
+    BrokenNonempty,
+}
+
 #[cfg(test)]
 pub(super) fn mapper(args: &[String], registered: Option<usize>) -> Result<String> {
     mapper_impl(
@@ -800,7 +920,7 @@ pub(super) fn mapper(args: &[String], registered: Option<usize>) -> Result<Strin
         registered,
         &std::collections::BTreeMap::new(),
         &lifecycle::Scope::default(),
-        false,
+        MapperOutput::Normal,
     )
 }
 pub(super) fn mapper_scoped(
@@ -815,18 +935,23 @@ pub(super) fn mapper_scoped(
             .map(|f| f.registered_by_source.clone())
             .unwrap_or_default(),
         scope,
-        false,
+        MapperOutput::Normal,
     )
 }
-pub(super) fn mapper_rejected_success(args: &[String], scope: &lifecycle::Scope) -> Result<String> {
-    mapper_impl(args, Some(2), &BTreeMap::new(), scope, true)
+pub(super) fn mapper_fixture(
+    args: &[String],
+    scope: &lifecycle::Scope,
+    output: MapperOutput,
+) -> Result<String> {
+    let registered = (output == MapperOutput::RejectedIntrinsics).then_some(2);
+    mapper_impl(args, registered, &BTreeMap::new(), scope, output)
 }
 fn mapper_impl(
     args: &[String],
     registered: Option<usize>,
     limits: &BTreeMap<String, usize>,
     scope: &lifecycle::Scope,
-    rejected_success: bool,
+    output: MapperOutput,
 ) -> Result<String> {
     let db = sql(Connection::open(engine::argument(args, "--database_path")?))?;
     let mut q = sql(db.prepare("SELECT image_id,name,camera_id FROM images ORDER BY image_id"))?;
@@ -946,7 +1071,7 @@ fn mapper_impl(
             }
         }
     }
-    if rejected_success {
+    if output == MapperOutput::RejectedIntrinsics {
         for camera in &mut model.cameras {
             if camera.model_id != 2 || camera.params.len() != 4 {
                 return Err(invalid(
@@ -958,8 +1083,40 @@ fn mapper_impl(
     }
     model.validate()?;
     let out = PathBuf::from(engine::argument(args, "--output_path")?);
-    model.write(&out.join("0"))?;
-    if rejected_success {
+    if matches!(
+        output,
+        MapperOutput::Normal | MapperOutput::RejectedIntrinsics
+    ) {
+        model.write(&out.join("0"))?;
+    } else {
+        // A real successful invocation can leave multiple numbered outputs.
+        // Keep a healthy sibling even when the first model must be rejected.
+        if output != MapperOutput::EmptyOnly {
+            model.write(&out.join("1"))?;
+        }
+        if output != MapperOutput::BrokenNonempty {
+            model.images.truncate(3);
+            model.points.clear();
+            for image in &mut model.images {
+                for observation in &mut image.observations {
+                    observation.point = None;
+                }
+            }
+        }
+        if matches!(
+            output,
+            MapperOutput::DanglingEmpty | MapperOutput::BrokenNonempty
+        ) {
+            let observation = model
+                .images
+                .first_mut()
+                .and_then(|image| image.observations.first_mut())
+                .ok_or_else(|| invalid("missing observation in broken Mapper fixture"))?;
+            observation.point = Some(POINTS as u64 + 1);
+        }
+        model.write(&out.join("0"))?;
+    }
+    if output == MapperOutput::RejectedIntrinsics {
         return Ok("Registering initial image pair #1 and #2\nGlobal bundle adjustment\nDiscarding reconstruction due to bad initial pair\nFinding good initial image pair\nNo good initial image pair found.\n".into());
     }
     Ok(format!(
