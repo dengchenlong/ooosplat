@@ -4,7 +4,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { confirm, open, save } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import type { AppRuntimeStatus, AppSettings, ColmapAccelerationStatus, EngineStatus, GaussianCrop, GaussianEditSaveSession, GaussianEditState, GaussianExportProgress, GaussianExportResult, GaussianImportProbe, GaussianImportSelection, GaussianImportSession, GaussianPreviewDescriptor, GaussianSplitProgress, GaussianTransform, GaussianVideoExportResult, GaussianVideoExportSession, InputType, PipelineEvent, PipelineResult, ProbeAndPlan, ProjectAssetDescriptor, ProjectOverview, ProjectSummary, ProjectTaskDetail, Quality, ReshootInputInfo, ReshootSourceInfo, RuntimeEstimate, SplitObjectBackgroundParams, SplitObjectBackgroundResult } from "../types/pipeline";
+import type { AppRuntimeStatus, AppSettings, ColmapAccelerationStatus, EngineStatus, ExportObjectMeshParams, ExportObjectMeshResult, GaussianCrop, GaussianEditSaveSession, GaussianEditState, GaussianExportProgress, GaussianExportResult, GaussianImportProbe, GaussianImportSelection, GaussianImportSession, GaussianPreviewDescriptor, GaussianSplitProgress, GaussianTransform, GaussianVideoExportResult, GaussianVideoExportSession, InputType, MeshExportProgress, PipelineEvent, PipelineResult, ProbeAndPlan, ProjectAssetDescriptor, ProjectOverview, ProjectSummary, ProjectTaskDetail, Quality, ReshootInputInfo, ReshootSourceInfo, RuntimeEstimate, SplitObjectBackgroundParams, SplitObjectBackgroundResult } from "../types/pipeline";
 import type { TelemetryPreferences } from "../types/telemetry";
 import type { ErrorReportDraft, ErrorReportReceipt } from "../types/diagnostics";
 import { getCurrentLocale, translate } from "../i18n";
@@ -185,6 +185,13 @@ export async function splitObjectBackground(projectId: string, params?: SplitObj
   return invoke<SplitObjectBackgroundResult>("split_object_background", { projectId, params });
 }
 export async function onGaussianSplitProgress(handler: (event: GaussianSplitProgress) => void): Promise<UnlistenFn> { return listen<GaussianSplitProgress>("gaussian-split-progress", ({ payload }) => handler(payload)); }
+/** Runs the M1 mesh pipeline and publishes `assets/object-01.glb` (issue #20). */
+export async function exportObjectMesh(projectId: string, params?: ExportObjectMeshParams): Promise<ExportObjectMeshResult> {
+  return invoke<ExportObjectMeshResult>("export_object_mesh", { projectId, params });
+}
+/** Cancels the mesh export currently running, if any (issue #20). */
+export async function cancelObjectMeshExport(): Promise<void> { return invoke("cancel_object_mesh_export"); }
+export async function onMeshExportProgress(handler: (event: MeshExportProgress) => void): Promise<UnlistenFn> { return listen<MeshExportProgress>("mesh-export-progress", ({ payload }) => handler(payload)); }
 export async function readGaussianPreviewChunk(readToken: string, offset: number, length: number): Promise<ArrayBuffer | Uint8Array> {
   return invoke("read_gaussian_preview_chunk", undefined, { headers: { "x-ooosplat-preview-token": readToken, "x-ooosplat-offset": String(offset), "x-ooosplat-length": String(length) } });
 }

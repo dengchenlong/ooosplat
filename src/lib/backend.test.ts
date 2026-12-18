@@ -12,7 +12,7 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ confirm: mocks.confirm, open: vi.fn(), save: vi.fn() }));
 vi.mock("@tauri-apps/plugin-opener", () => ({ revealItemInDir: vi.fn() }));
 
-import { probeAndPlan, prepareErrorReport,sendErrorReport,beginGaussianVideoExport,beginGaussianHtmlExport,commitGaussianHtmlExport,cancelGaussianHtmlExport,checkColmapAcceleration, classifyDroppedInput, confirmSmallImageSequence, getAppRuntimeStatus, revealProject, revealProjectLogs } from "./backend";
+import { probeAndPlan, prepareErrorReport,sendErrorReport,beginGaussianVideoExport,beginGaussianHtmlExport,commitGaussianHtmlExport,cancelGaussianHtmlExport,checkColmapAcceleration, classifyDroppedInput, confirmSmallImageSequence, getAppRuntimeStatus, revealProject, revealProjectLogs, exportObjectMesh, cancelObjectMeshExport, onMeshExportProgress } from "./backend";
 import { startPipeline } from './backend';
 
 describe("backend browser guards", () => {
@@ -96,5 +96,15 @@ describe("backend browser guards", () => {
       expect.objectContaining({ title: "图片数量较少", kind: "warning", okLabel: "继续生成", cancelLabel: "取消生成" }),
     );
     expect(mocks.confirm.mock.calls[0][0]).toContain("60%–80%");
+  });
+  it("forwards the mesh export request and cancel command to the backend", async () => {
+    mocks.invoke.mockResolvedValueOnce({ glbPath: "assets/object-01.glb" });
+    await exportObjectMesh("proj", { voxelSize: 0.05, simplifyRatio: 0.5 });
+    expect(mocks.invoke).toHaveBeenLastCalledWith("export_object_mesh", { projectId: "proj", params: { voxelSize: 0.05, simplifyRatio: 0.5 } });
+    await cancelObjectMeshExport();
+    expect(mocks.invoke).toHaveBeenLastCalledWith("cancel_object_mesh_export");
+    await onMeshExportProgress(() => undefined);
+    const { listen } = await import("@tauri-apps/api/event");
+    expect(listen).toHaveBeenCalledWith("mesh-export-progress", expect.any(Function));
   });
 });

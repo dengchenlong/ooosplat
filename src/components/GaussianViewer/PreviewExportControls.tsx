@@ -13,7 +13,7 @@ export function PreviewOrientationControl({ orientation, disabled, onChange }: {
     {(["portrait", "landscape"] as const).map(value => <button key={value} type="button" className={orientation === value ? "active" : ""} aria-pressed={orientation === value} disabled={disabled} onClick={() => onChange(value)}>{t(value === "portrait" ? "export.portrait" : "export.landscape")}</button>)}
   </div>;
 }
-export function PreviewExportMenu({ mode, disabled, videoSupported, videoReason, onVideo, onHtml, onModel }: {
+export function PreviewExportMenu({ mode, disabled, videoSupported, videoReason, onVideo, onHtml, onModel, onMesh }: {
     mode: "adjust" | "preview";
     disabled: boolean;
     videoSupported: boolean;
@@ -21,6 +21,7 @@ export function PreviewExportMenu({ mode, disabled, videoSupported, videoReason,
     onVideo: () => void;
     onHtml: () => void;
     onModel: (format: ModelFormat) => void;
+    onMesh?: () => void;
 }) {
     const { t } = useI18n();
     const [open, setOpen] = useState(false);
@@ -47,6 +48,7 @@ export function PreviewExportMenu({ mode, disabled, videoSupported, videoReason,
         <p className="export-model-hint">{t("export.compactSizeHint")}</p>
         {mode === "preview" && <button role="menuitem" type="button" disabled={!videoSupported} title={videoReason ?? undefined} onClick={() => { close(); onVideo(); }}><Film size={14}/>{t("export.video")}</button>}
         <button role="menuitem" type="button" onClick={() => { close(); onHtml(); }}><FileCode2 size={14}/>{t("export.html")}</button>
+        {onMesh && <button role="menuitem" type="button" onClick={() => { close(); onMesh(); }}><Box size={14}/>{t("export.mesh")}</button>}
       </div>
     </>}
   </div>;

@@ -59,8 +59,11 @@ import appLogo from "../../../assets/app-icon.svg";
 import {
   beginGaussianHtmlExport,
   cancelGaussianHtmlExport,
+  cancelObjectMeshExport,
   commitGaussianHtmlExport,
+  exportObjectMesh,
   onGaussianHtmlExportProgress,
+  onMeshExportProgress,
   beginGaussianVideoExport,
   cancelGaussianVideoExport,
   commitGaussianVideoExport,
@@ -82,6 +85,8 @@ import type {
   GaussianHtmlView,
   GaussianHtmlExportResult,
   GaussianHtmlExportProgress,
+  ExportObjectMeshResult,
+  MeshExportProgress,
   VideoOrientation,
   TrainingReferenceView,
 } from "../../types/pipeline";
@@ -1042,6 +1047,8 @@ export function GaussianViewer({ previewSessionId, onExit, onDisposed, pipelineR
   const videoSessionRef = useRef<GaussianVideoExportSession | null>(null);
   const htmlSessionRef = useRef<GaussianVideoExportSession | null>(null);
   const htmlCancelRef = useRef(false);
+  const meshCancelRef = useRef(false);
+  const meshBusyRef = useRef(false);
   const exportBusyRef = useRef(false);
   const viewportElementRef = useRef<HTMLDivElement | null>(null);
   const [mode, setMode] = useState<ViewerMode>("adjust");
@@ -1087,6 +1094,10 @@ export function GaussianViewer({ previewSessionId, onExit, onDisposed, pipelineR
   const [htmlProgress, setHtmlProgress] = useState<GaussianHtmlExportProgress | null>(null);
   const [htmlResult, setHtmlResult] = useState<GaussianHtmlExportResult | null>(null);
   const [htmlError, setHtmlError] = useState<string | null>(null);
+  const [meshBusy, setMeshBusy] = useState(false);
+  const [meshProgress, setMeshProgress] = useState<MeshExportProgress | null>(null);
+  const [meshResult, setMeshResult] = useState<ExportObjectMeshResult | null>(null);
+  const [meshError, setMeshError] = useState<string | null>(null);
   const [pendingNavigation, setPendingNavigation] = useState<"preview" | "exit" | null>(null);
   const [navigationSaving, setNavigationSaving] = useState(false);
   const [cropFreezing, setCropFreezing] = useState(false);
@@ -1113,7 +1124,7 @@ export function GaussianViewer({ previewSessionId, onExit, onDisposed, pipelineR
   const onAnimationStatus = useCallback((status: AnimationStatus) => setAnimationStatus(status), []);
   const gaussianExporting = !["closed", "completed", "error"].includes(gaussianExportDialog.phase);
   const mcpExporting = useMcpExportActivity(state => state.projectId !== null && state.projectId === store.descriptor?.projectId);
-  const localOperationBusy = savingEdits || navigationSaving || pendingNavigation !== null || htmlBusy || htmlConfirm || cropFreezing || gaussianExporting || !["idle", "completed", "error"].includes(videoPhase);
+  const localOperationBusy = savingEdits || navigationSaving || pendingNavigation !== null || htmlBusy || htmlConfirm || meshBusy || cropFreezing || gaussianExporting || !["idle", "completed", "error"].includes(videoPhase);
   const editorBusy = localOperationBusy || gizmoDragging || selectionBusy || selectionDrag !== null;
   useEffect(() => {
     const projectId = store.descriptor?.projectId ?? null;
@@ -1194,6 +1205,15 @@ export function GaussianViewer({ previewSessionId, onExit, onDisposed, pipelineR
   }, []);
 
   useEffect(() => {
+    let disposed = false;
+    let unlisten: undefined | (() => void);
+    void onMeshExportProgress((event) => {
+      if (store.descriptor && event.projectId === store.descriptor.projectId) setMeshProgress(event);
+    }).then(fn => { if (disposed) fn(); else unlisten = fn; });
+    return () => { disposed = true; unlisten?.(); };
+  }, [store.descriptor?.projectId]);
+
+  useEffect(() => {
     const descriptor = store.descriptor;
     if (!descriptor) return;
     const maskKey = descriptor.editMaskAssetUrl ? `${descriptor.projectId}:${descriptor.editMaskAssetUrl}` : descriptor.projectId;
@@ -1250,6 +1270,7 @@ export function GaussianViewer({ previewSessionId, onExit, onDisposed, pipelineR
     if (session) void cancelGaussianVideoExport(session.exportId);
     htmlCancelRef.current = true;
     if (htmlSessionRef.current) void cancelGaussianHtmlExport(htmlSessionRef.current.exportId);
+    if (meshBusyRef.current) void cancelObjectMeshExport().catch(() => undefined);
   }, []);
 
   useEffect(() => {
@@ -1413,6 +1434,31 @@ export function GaussianViewer({ previewSessionId, onExit, onDisposed, pipelineR
   const cancelHtml = () => {
     htmlCancelRef.current = true;
     if (htmlSessionRef.current) void cancelGaussianHtmlExport(htmlSessionRef.current.exportId).catch((error: unknown) => setHtmlError(String(error)));
+  };
+  const cancelMesh = () => {
+    meshCancelRef.current = true;
+    void cancelObjectMeshExport().catch((error: unknown) => setMeshError(String(error)));
+  };
+  const exportMesh = async () => {
+    if (!store.descriptor || meshBusyRef.current || exportBusyRef.current) return;
+    meshBusyRef.current = true;
+    exportBusyRef.current = true;
+    meshCancelRef.current = false;
+    setMeshBusy(true);
+    setMeshError(null);
+    setMeshResult(null);
+    setMeshProgress(null);
+    try {
+      const result = await exportObjectMesh(store.descriptor.projectId);
+      if (meshCancelRef.current) return;
+      setMeshResult(result);
+    } catch (error) {
+      if (!meshCancelRef.current) setMeshError(error instanceof Error ? error.message : String(error));
+    } finally {
+      meshBusyRef.current = false;
+      exportBusyRef.current = false;
+      setMeshBusy(false);
+    }
   };
   const exportHtml = async () => {
     if (!store.descriptor || !sceneApiRef.current || exportBusyRef.current) return;
@@ -1776,7 +1822,7 @@ export function GaussianViewer({ previewSessionId, onExit, onDisposed, pipelineR
         </>}
         {videoBusy ? <button type="button" className="video-cancel" onClick={cancelVideo}><X size={14} />{t("viewer.cancelExport")}</button>
           : htmlBusy ? <button type="button" className="video-cancel" onClick={cancelHtml}><X size={14} />{t("viewer.cancelExport")}</button>
-          : <PreviewExportMenu mode={mode} disabled={busy || viewport.phase !== "ready"} videoSupported={videoCapability.supported} videoReason={videoCapability.reason} onModel={format => void exportGaussian(format)} onVideo={() => void exportVideo()} onHtml={() => setHtmlConfirm(true)} />}
+          : <PreviewExportMenu mode={mode} disabled={busy || viewport.phase !== "ready"} videoSupported={videoCapability.supported} videoReason={videoCapability.reason} onModel={format => void exportGaussian(format)} onVideo={() => void exportVideo()} onHtml={() => setHtmlConfirm(true)} onMesh={() => void exportMesh()} />}
       </div>
     </div>
     {pipelineRunning && <div className="preview-resource-note">{t("viewer.resourceNote")}</div>}
@@ -1837,6 +1883,7 @@ export function GaussianViewer({ previewSessionId, onExit, onDisposed, pipelineR
       {mode === "preview" && <span><b>{t("viewer.videoEncoding")}</b>{videoCapability.checking ? t("viewer.checking") : videoCapability.supported ? t("viewer.h264Ready") : t("common.unavailable")}</span>}
       {videoResult && mode === "preview" && <button className="statusbar-file-action" type="button" title={videoResult.path} onClick={() => void revealFile(videoResult.path)}><FolderOpen size={12} /><b>{t("viewer.exported")}</b>{videoResult.path.split(/[\\/]/).at(-1)} · {formatBytes(videoResult.fileSize, locale)}</button>}
       {htmlResult && <button className="statusbar-file-action" type="button" title={htmlResult.path} onClick={() => void revealFile(htmlResult.path).catch((error: unknown) => setHtmlError(String(error)))}><FolderOpen size={12} /><b>{t("viewer.exported")}</b>{htmlResult.path.split(/[\\/]/).at(-1)} · {formatBytes(htmlResult.fileSize, locale)}</button>}
+      {meshResult && <button className="statusbar-file-action" type="button" title={meshResult.glbPath} onClick={() => void revealFile(meshResult.glbPath).catch((error: unknown) => setMeshError(String(error)))}><FolderOpen size={12} /><b>{t("viewer.exported")}</b>{meshResult.glbPath.split(/[\\/]/).at(-1)} · {t("export.meshSummary", { vertices: meshResult.vertices, triangles: meshResult.triangles })}</button>}
       </div>
       {mode === "adjust" && <RoamSpeedControl value={roamSpeed} disabled={busy || interactionBlocked || selectionDrag !== null || orthographicProjection}
         onChange={setRoamSpeed} onCommit={saveRoamSpeed} onFocusCanvas={returnCanvasFocus} />}
@@ -1847,6 +1894,8 @@ export function GaussianViewer({ previewSessionId, onExit, onDisposed, pipelineR
     {mode === "preview" && videoError && <div className="preview-video-message error">{t("viewer.exportFailed", { detail: videoError })}</div>}
     {htmlError && <div className="preview-video-message error">{t("export.failed", {detail:htmlError})}</div>}
     {htmlBusy && <div className="html-export-progress" role="status"><LoaderCircle className="spin" size={18} /><span>{t(htmlProgress?.phase === "packing" ? "export.packing" : htmlProgress?.phase === "completed" ? "export.completed" : "export.preparing")}</span><progress max="100" value={htmlProgress?.progress ?? 0} /><span>{Math.floor(htmlProgress?.progress ?? 0)}%</span><button type="button" onClick={cancelHtml}>{t("common.cancel")}</button></div>}
+    {meshError && <div className="preview-video-message error">{t("export.meshFailed", { detail: meshError })}</div>}
+    {meshBusy && <div className="html-export-progress" role="status"><LoaderCircle className="spin" size={18} /><span>{t(meshProgress?.stage === "rendering" ? "export.meshRendering" : meshProgress?.stage === "fusing" ? "export.meshFusing" : meshProgress?.stage === "surface" ? "export.meshSurface" : meshProgress?.stage === "post" ? "export.meshPost" : meshProgress?.stage === "publishing" ? "export.meshPublishing" : "export.meshPreparing", { current: (meshProgress?.frameIndex ?? 0) + 1, total: meshProgress?.frameCount ?? 0 })}</span><progress max="100" value={meshProgress?.progress ?? 0} /><span>{Math.floor(meshProgress?.progress ?? 0)}%</span><button type="button" onClick={cancelMesh}>{t("common.cancel")}</button></div>}
     <PlyExportDialog
       state={gaussianExportDialog}
       progress={gaussianExportProgress}

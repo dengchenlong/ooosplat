@@ -206,12 +206,42 @@ fn bounds_of(splats: &[SplatCore]) -> Result<([f64; 3], [f64; 3])> {
     Ok((min, max))
 }
 
+/// Progress emitted while the M1 mesh pipeline runs (issue #20).
+///
+/// The per-frame event mirrors `ObjectSplitEvent::VotingFrame`: rendering one
+/// depth map per frame is the dominant cost, so the caller learns each frame's
+/// completion instead of only start/end.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MeshEvent<'a> {
+    /// Every frame's depth has been rendered; `frame_count` frames in total.
+    FramesRendering {
+        frame_index: u64,
+        frame_count: u64,
+        frame_name: &'a str,
+    },
+    FramesRendered {
+        frame_count: u64,
+    },
+    /// TSDF fusion over the frames (`voxels_fused` voxels).
+    Fusing,
+    Fused {
+        voxels_fused: u64,
+    },
+    ExtractingSurface,
+    /// Component cleanup / simplification / calibration phase marker.
+    PostProcessing,
+    /// The build finished; the caller is about to write or publish the GLB.
+    Built,
+}
+
 /// Renders the object depth for every (or the first `max_frames`) COLMAP
 /// frame at the configured resolution.
 fn render_frames(
     splats: &[SplatCore],
     model_dir: &Path,
     options: &MeshOptions,
+    check_cancelled: &dyn Fn() -> Result<()>,
+    on_frame: &mut dyn FnMut(MeshEvent<'_>),
 ) -> Result<Vec<DepthFrame>> {
     let intrinsics = read_camera_intrinsics(model_dir)?;
     if intrinsics.camera.width == 0 || intrinsics.camera.height == 0 {
@@ -230,7 +260,10 @@ fn render_frames(
     let limit = options.max_frames.unwrap_or(images.len()).min(images.len());
     let raster = crate::reconstruction::mesh::depth::DepthRasterOptions::default();
     let mut frames = Vec::with_capacity(limit);
-    for image in images.iter().take(limit) {
+    for (index, image) in images.iter().take(limit).enumerate() {
+        // The depth pass is the dominant cost: poll for cancellation once per
+        // frame so a cancelled export stops promptly and publishes nothing.
+        check_cancelled()?;
         let mut depth = render_depth(splats, &projection, &image.pose, width, height, &raster);
         // Sparse splat clouds leave 1-2 px pinholes and a staircase profile;
         // fill the holes, then median-smooth within a depth tolerance.
@@ -242,16 +275,45 @@ fn render_frames(
             pose: image.pose,
             depth,
         });
+        on_frame(MeshEvent::FramesRendering {
+            frame_index: index as u64,
+            frame_count: limit as u64,
+            frame_name: &image.name,
+        });
     }
+    on_frame(MeshEvent::FramesRendered {
+        frame_count: frames.len() as u64,
+    });
     Ok(frames)
 }
 
 /// Runs the whole pipeline for one project. Never writes to the project:
 /// the caller decides where the GLB goes.
+///
+/// Prefer [`build_object_mesh_reported`] when the caller needs per-frame
+/// progress or cancellation; this wrapper keeps the pre-#20 signature and
+/// produces a byte-identical mesh.
 pub fn build_object_mesh(
     project_root: &Path,
     model_dir: &Path,
     options: &MeshOptions,
+) -> Result<MeshBuild> {
+    build_object_mesh_reported(project_root, model_dir, options, &|| Ok(()), &mut |_| {})
+}
+
+/// [`build_object_mesh`] with per-frame progress reporting and a cancellation
+/// probe (issue #20).
+///
+/// `check_cancelled` is polled once per rendered frame and again before the
+/// fusion / surface / post-processing stages: a cancelled run returns
+/// `SplatError::Cancelled` and writes nothing. The mesh is identical to the
+/// one [`build_object_mesh`] produces for the same options.
+pub fn build_object_mesh_reported(
+    project_root: &Path,
+    model_dir: &Path,
+    options: &MeshOptions,
+    check_cancelled: &dyn Fn() -> Result<()>,
+    on_event: &mut dyn FnMut(MeshEvent<'_>),
 ) -> Result<MeshBuild> {
     let ply = object_ply_path(project_root)?;
     // Reuses the existing streaming reader for positions/scales; the layout
@@ -281,7 +343,9 @@ pub fn build_object_mesh(
     }
     let truncation = voxel_size * options.truncation_voxels;
 
-    let frames = render_frames(&splats, model_dir, options)?;
+    let frames = render_frames(&splats, model_dir, options, check_cancelled, on_event)?;
+    check_cancelled()?;
+    on_event(MeshEvent::Fusing);
     let spec = GridSpec::from_bounds(min, max, voxel_size, truncation)?;
     let mut grid = TsdfGrid::new(spec);
     let fuse_options = FuseOptions {
@@ -290,6 +354,9 @@ pub fn build_object_mesh(
     };
     fuse_into(&mut grid, &frames, &fuse_options)?;
     let voxels_fused = grid.fused_voxels;
+    on_event(MeshEvent::Fused { voxels_fused });
+    check_cancelled()?;
+    on_event(MeshEvent::ExtractingSurface);
     let mut mesh = extract_surface(&grid);
 
     let mut colored: Vec<ColoredSplat> = Vec::with_capacity(splats.len());
@@ -301,6 +368,7 @@ pub fn build_object_mesh(
     assign_nearest_colors(&mut mesh, &colored, cell);
 
     // --- issue #17: component cleanup, simplification, scale calibration ---
+    on_event(MeshEvent::PostProcessing);
     let components_before = crate::reconstruction::mesh::cleanup::components(&mesh).len();
     if options.keep_largest_only || options.min_component_ratio.is_some() {
         let ratio = options.min_component_ratio.unwrap_or(0.0);
@@ -373,7 +441,8 @@ pub fn build_object_mesh(
         }
     }
 
-    Ok(MeshBuild {
+    check_cancelled()?;
+    let build = MeshBuild {
         mesh,
         splats: layout.splat_count,
         frames: frames.len(),
@@ -386,7 +455,9 @@ pub fn build_object_mesh(
         triangles_before_simplify,
         scale_factor,
         units,
-    })
+    };
+    on_event(MeshEvent::Built);
+    Ok(build)
 }
 
 /// Writes the GLB and returns the summary with `out` filled in.
@@ -504,7 +575,7 @@ pub fn publish_mesh_glb(project_root: &Path, build: &MeshBuild) -> Result<MeshSu
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests_support {
     use super::*;
     use crate::reconstruction::ply::SH_C0;
     use std::io::Write;
@@ -598,7 +669,7 @@ mod tests {
     }
 
     /// Fibonacci-distributed unit sphere splats, radius 1, centred at origin.
-    fn sphere_splats(count: usize) -> Vec<([f64; 3], [f32; 3])> {
+    pub(crate) fn sphere_splats(count: usize) -> Vec<([f64; 3], [f32; 3])> {
         let golden = std::f64::consts::PI * (1.0 + 5.0_f64.sqrt());
         (0..count)
             .map(|index| {
@@ -616,7 +687,7 @@ mod tests {
             .collect()
     }
 
-    fn write_object_ply(path: &Path, splats: &[([f64; 3], [f32; 3])]) {
+    pub(crate) fn write_object_ply(path: &Path, splats: &[([f64; 3], [f32; 3])]) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let properties = "property float x\nproperty float y\nproperty float z\n\
 property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n\
@@ -647,7 +718,7 @@ property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float
         std::fs::write(path, bytes).unwrap();
     }
 
-    fn write_model(model_dir: &Path) {
+    pub(crate) fn write_model(model_dir: &Path) {
         std::fs::create_dir_all(model_dir).unwrap();
         let mut cameras = std::fs::File::create(model_dir.join("cameras.bin")).unwrap();
         cameras.write_all(&1_u64.to_le_bytes()).unwrap();
@@ -693,7 +764,7 @@ property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float
     ///
     /// `final.ply` is written too (same splats), because issue #11 publishes the
     /// mesh into a manifest whose `source` block hashes and counts it.
-    fn sphere_project(root: &Path, splat_count: usize) {
+    pub(crate) fn sphere_project(root: &Path, splat_count: usize) {
         let splats = sphere_splats(splat_count);
         write_object_ply(&root.join(OBJECT_PLY_RELATIVE_V2), &splats);
         write_object_ply(&root.join("final.ply"), &splats);
@@ -1308,5 +1379,238 @@ property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float
             .filter(|name| name.ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::tests_support::*;
+    use super::*;
+
+    /// The progress-reporting entry point must produce the same mesh as the
+    /// pre-#20 signature (issue #20 cross-cutting constraint).
+    #[test]
+    fn reported_build_matches_the_plain_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        sphere_project(root, 8_000);
+        let model = root.join("work/colmap/sparse/0");
+        let options = MeshOptions {
+            voxel_size: Some(0.06),
+            min_observations: 1,
+            depth_scale: 2,
+            ..MeshOptions::default()
+        };
+        let plain = build_object_mesh(root, &model, &options).unwrap();
+        let mut events = 0_usize;
+        let reported =
+            build_object_mesh_reported(root, &model, &options, &|| Ok(()), &mut |_| events += 1)
+                .unwrap();
+        assert_eq!(plain.mesh, reported.mesh);
+        assert_eq!(plain.splats, reported.splats);
+        assert_eq!(plain.frames, reported.frames);
+        assert_eq!(plain.voxels_fused, reported.voxels_fused);
+        assert_eq!(plain.voxel_size, reported.voxel_size);
+        assert_eq!(plain.object_bounds, reported.object_bounds);
+        assert_eq!(plain.components, reported.components);
+        assert_eq!(plain.components_removed, reported.components_removed);
+        assert!(events > 0);
+    }
+
+    /// One `FramesRendering` event per fused frame, with indices 0..N and the
+    /// COLMAP image name carried through.
+    #[test]
+    fn reported_build_emits_a_progress_event_per_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        sphere_project(root, 2_000);
+        let model = root.join("work/colmap/sparse/0");
+        let options = MeshOptions {
+            voxel_size: Some(0.6),
+            min_observations: 1,
+            depth_scale: 4,
+            max_frames: Some(5),
+            ..MeshOptions::default()
+        };
+        let mut timeline: Vec<MeshEvent<'static>> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        build_object_mesh_reported(root, &model, &options, &|| Ok(()), &mut |event| {
+            if let MeshEvent::FramesRendering {
+                frame_index,
+                frame_count,
+                frame_name,
+            } = &event
+            {
+                names.push(frame_name.to_string());
+                assert_eq!(*frame_count, 5);
+                assert_eq!(*frame_index, names.len() as u64 - 1);
+            }
+            // Leak-free owned copy for the assertion below.
+            timeline.push(owned(&event));
+        })
+        .unwrap();
+        assert_eq!(
+            names,
+            vec![
+                "frame_000001.jpg",
+                "frame_000002.jpg",
+                "frame_000003.jpg",
+                "frame_000004.jpg",
+                "frame_000005.jpg"
+            ]
+        );
+        // Order: 5 frame events, rendered, fusing, fused, surface, post, built.
+        assert_eq!(timeline.len(), 5 + 6);
+        assert_eq!(timeline[5], MeshEvent::FramesRendered { frame_count: 5 });
+        assert_eq!(timeline[6], MeshEvent::Fusing);
+        assert!(matches!(timeline[7], MeshEvent::Fused { voxels_fused } if voxels_fused > 0));
+        assert_eq!(timeline[8], MeshEvent::ExtractingSurface);
+        assert_eq!(timeline[9], MeshEvent::PostProcessing);
+        assert_eq!(timeline[10], MeshEvent::Built);
+    }
+
+    /// Cancellation stops the per-frame render loop and reports `Cancelled`
+    /// before anything is fused, so a cancelled run has nothing to publish.
+    #[test]
+    fn cancelling_mid_render_stops_the_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        sphere_project(root, 4_000);
+        let model = root.join("work/colmap/sparse/0");
+        let options = MeshOptions {
+            voxel_size: Some(0.1),
+            min_observations: 1,
+            depth_scale: 2,
+            ..MeshOptions::default()
+        };
+        let rendered = std::cell::Cell::new(0_u64);
+        let error = build_object_mesh_reported(
+            root,
+            &model,
+            &options,
+            &|| {
+                if rendered.get() >= 3 {
+                    Err(SplatError::Cancelled)
+                } else {
+                    Ok(())
+                }
+            },
+            &mut |event| {
+                if matches!(event, MeshEvent::FramesRendering { .. }) {
+                    rendered.set(rendered.get() + 1);
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(error, SplatError::Cancelled), "{error}");
+        assert_eq!(rendered.get(), 3, "stopped after the third frame");
+    }
+
+    /// A cancelled build publishes nothing: no GLB, no manifest entry, no
+    /// dot-temp, and the existing assets are untouched.
+    #[test]
+    fn a_cancelled_build_leaves_the_project_assets_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        sphere_project(root, 4_000);
+        let model = root.join("work/colmap/sparse/0");
+        let options = MeshOptions {
+            voxel_size: Some(0.1),
+            min_observations: 1,
+            depth_scale: 2,
+            ..MeshOptions::default()
+        };
+        let object_ply = root.join(OBJECT_PLY_RELATIVE_V2);
+        let before = crate::reconstruction::assets::sha256_file(&object_ply).unwrap();
+        let error = build_object_mesh_reported(
+            root,
+            &model,
+            &options,
+            &|| Err(SplatError::Cancelled),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(error, SplatError::Cancelled));
+        assert!(!root.join("assets/object-01.glb").exists());
+        assert!(!root.join("assets/manifest.json").exists());
+        assert_eq!(
+            before,
+            crate::reconstruction::assets::sha256_file(&object_ply).unwrap()
+        );
+    }
+
+    /// A failing mesh extraction must not touch the already-published
+    /// `object-01.ply` or the manifest (issue #20 failure semantics).
+    #[test]
+    fn a_failed_build_does_not_break_the_existing_assets() {
+        use crate::reconstruction::assets::{
+            read_manifest, sha256_file, AssetEntry, AssetFormat, AssetKind,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        sphere_project(root, 4_000);
+        let assets = root.join("assets");
+        let object_ply = assets.join("object-01.ply");
+        assert!(object_ply.is_file());
+        let hash_before = sha256_file(&object_ply).unwrap();
+        let entry = AssetEntry::new(
+            AssetKind::Object,
+            1,
+            AssetFormat::Ply,
+            "object-01.ply",
+            object_ply.metadata().unwrap().len(),
+            hash_before.clone(),
+        )
+        .with_splat_count(4_000);
+        crate::reconstruction::assets::upsert_asset_entry(
+            &assets,
+            crate::reconstruction::assets::source_from_final_ply(root).unwrap(),
+            entry,
+            1,
+        )
+        .unwrap();
+        let entries_before = read_manifest(&assets).unwrap().unwrap().assets.len();
+
+        // A model dir that cannot be read makes the build fail.
+        let error = build_object_mesh(root, &root.join("no/such/model"), &MeshOptions::default())
+            .unwrap_err();
+        assert!(!error.to_string().is_empty());
+        assert_eq!(hash_before, sha256_file(&object_ply).unwrap());
+        let manifest = read_manifest(&assets).unwrap().unwrap();
+        assert_eq!(manifest.assets.len(), entries_before);
+        assert!(!root.join("assets/object-01.glb").exists());
+        let leftovers: Vec<String> = std::fs::read_dir(&assets)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    /// Turns a borrowed event into an owned comparable copy for assertions.
+    fn owned(event: &MeshEvent<'_>) -> MeshEvent<'static> {
+        match event {
+            MeshEvent::FramesRendering {
+                frame_index,
+                frame_count,
+                frame_name: _,
+            } => MeshEvent::FramesRendering {
+                frame_index: *frame_index,
+                frame_count: *frame_count,
+                frame_name: "",
+            },
+            MeshEvent::FramesRendered { frame_count } => MeshEvent::FramesRendered {
+                frame_count: *frame_count,
+            },
+            MeshEvent::Fusing => MeshEvent::Fusing,
+            MeshEvent::Fused { voxels_fused } => MeshEvent::Fused {
+                voxels_fused: *voxels_fused,
+            },
+            MeshEvent::ExtractingSurface => MeshEvent::ExtractingSurface,
+            MeshEvent::PostProcessing => MeshEvent::PostProcessing,
+            MeshEvent::Built => MeshEvent::Built,
+        }
     }
 }

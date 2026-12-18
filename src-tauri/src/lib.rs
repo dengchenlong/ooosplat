@@ -135,6 +135,8 @@ pub fn run_app() {
             commands::start_incremental_reshoot_pipeline,
             commands::list_project_assets,
             commands::split_object_background,
+            commands::mesh_export::export_object_mesh,
+            commands::mesh_export::cancel_object_mesh_export,
             commands::resume_pipeline,
             commands::cancel_pipeline,
             commands::get_app_runtime_status,

@@ -85,4 +85,12 @@ describe("preview export controls", () => {
         expect(document.activeElement).toBe(button("压缩 PLY")); expect(onModel).not.toHaveBeenCalled();
         await click("压缩 PLY"); expect(onModel).toHaveBeenCalledExactlyOnceWith("compressedPly");
     });
+    it("offers the mesh export entry when onMesh is provided and closes after choosing it", async () => {
+        const onMesh = vi.fn();
+        await act(async () => root.render(<LanguageProvider><PreviewExportMenu mode="adjust" disabled={false} videoSupported videoReason={null} onVideo={vi.fn()} onHtml={vi.fn()} onModel={vi.fn()} onMesh={onMesh}/></LanguageProvider>));
+        await click("导出");
+        await click("导出网格（GLB）");
+        expect(onMesh).toHaveBeenCalledOnce();
+        expect(container.querySelector("#preview-export-options")).toBeNull();
+    });
 });

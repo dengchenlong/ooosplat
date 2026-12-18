@@ -8,6 +8,7 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 pub mod html_export;
+pub mod mesh_export;
 pub mod model_export;
 
 use crate::{
@@ -207,6 +208,10 @@ pub struct PreviewController {
     model_export: Mutex<Option<std::sync::Arc<model_export::ModelExportSession>>>,
     video_export: Mutex<Option<GaussianVideoExportSession>>,
     html_export: Mutex<Option<html_export::HtmlExportSession>>,
+    /// The `CancellationToken` of the mesh export currently running (issue #20).
+    /// `export_object_mesh` is a single request/response command, so there is
+    /// at most one in flight and no export id: cancelling just the token.
+    mesh_export_cancel: Mutex<Option<tokio_util::sync::CancellationToken>>,
     edit_save: Mutex<Option<GaussianEditSaveSession>>,
 }
 
@@ -1688,7 +1693,7 @@ pub async fn delete_project(
         .map_err(|e| SplatError::Process(e.to_string()))
 }
 
-fn parse_project_id(project_id: &str) -> Result<Uuid> {
+pub(super) fn parse_project_id(project_id: &str) -> Result<Uuid> {
     Uuid::parse_str(project_id).map_err(|_| SplatError::Process("项目 ID 无效".into()))
 }
 

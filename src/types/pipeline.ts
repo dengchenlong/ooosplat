@@ -423,3 +423,46 @@ export interface GaussianSplitProgress {
   frameCount: number;
   progress: number;
 }
+
+/** Optional overrides for the M1 object mesh export (issue #20). */
+export interface ExportObjectMeshParams {
+  voxelSize?: number;
+  resolution?: number;
+  truncationVoxels?: number;
+  minObservations?: number;
+  simplifyRatio?: number;
+  targetTriangles?: number;
+  minComponentRatio?: number;
+  keepLargestOnly?: boolean;
+  scaleMm?: number;
+  scaleFromMmRef?: [number, number];
+}
+
+/** Result of `exportObjectMesh`, mirroring the `MeshSummary` the CLI prints. */
+export interface ExportObjectMeshResult {
+  projectId: string;
+  splats: number;
+  frames: number;
+  voxelsFused: number;
+  vertices: number;
+  triangles: number;
+  bbox: [[number, number, number], [number, number, number]];
+  objectBbox: [[number, number, number], [number, number, number]];
+  voxelSize: number;
+  components: number;
+  componentsRemoved: number;
+  verticesBeforeSimplify: number | null;
+  trianglesBeforeSimplify: number | null;
+  scaleFactor: number;
+  units: string;
+  glbPath: string;
+  manifestPath: string;
+}
+
+export interface MeshExportProgress {
+  projectId: string;
+  stage: "rendering" | "fusing" | "surface" | "post" | "publishing" | "done";
+  frameIndex: number | null;
+  frameCount: number;
+  progress: number;
+}
